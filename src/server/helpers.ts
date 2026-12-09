@@ -1,0 +1,833 @@
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import {
+  academicYears,
+  classes,
+  classSubjects,
+  gradeCategories,
+  grades,
+  homeroomAssignments,
+  homeroomNotes,
+  promotionDecisions,
+  rankings,
+  reportCards,
+  reportVersions,
+  semesters,
+  studentEnrollments,
+  students,
+  subjects,
+  teachers,
+} from '../db/schema.ts';
+import {
+  calculateValidAverage,
+  computeCompetitionRankings,
+  generateRankProgressText,
+  getStudentNis,
+} from '../shared/academic.ts';
+import { getAppSettings } from './auth.ts';
+import type {
+  FullReportCardDTO,
+  GradeCategoryDTO,
+  PromotionStatus,
+  RankingMethod,
+  ReportStatus,
+} from '../shared/types.ts';
+
+export async function getClassSubjectsOrdered(classId: number) {
+  const csRows = await db
+    .select({
+      subjectId: subjects.id,
+      code: subjects.code,
+      name: subjects.name,
+      displayOrder: classSubjects.displayOrder,
+      isRequired: classSubjects.isRequired,
+    })
+    .from(classSubjects)
+    .innerJoin(subjects, eq(classSubjects.subjectId, subjects.id))
+    .where(and(eq(classSubjects.classId, classId), eq(subjects.isActive, true)))
+    .orderBy(asc(classSubjects.displayOrder), asc(subjects.displayOrder));
+
+  if (csRows.length > 0) return csRows;
+
+  // Fallback to all active subjects if class_subjects not mapped yet
+  const fallback = await db
+    .select({
+      subjectId: subjects.id,
+      code: subjects.code,
+      name: subjects.name,
+      displayOrder: subjects.displayOrder,
+    })
+    .from(subjects)
+    .where(eq(subjects.isActive, true))
+    .orderBy(asc(subjects.displayOrder));
+
+  return fallback.map((s) => ({ ...s, isRequired: true }));
+}
+
+export async function getClassStudentsForYear(classId: number, academicYearId: number) {
+  const enrolled = await db
+    .select({
+      student: students,
+      enrollmentId: studentEnrollments.id,
+      pesantrenClass: studentEnrollments.pesantrenClass,
+    })
+    .from(studentEnrollments)
+    .innerJoin(students, eq(studentEnrollments.studentId, students.id))
+    .where(
+      and(
+        eq(studentEnrollments.classId, classId),
+        eq(studentEnrollments.academicYearId, academicYearId)
+      )
+    )
+    .orderBy(asc(students.fullName));
+
+  if (enrolled.length > 0) return enrolled;
+
+  // Fallback for current_class_id if enrollment row missing
+  const direct = await db
+    .select()
+    .from(students)
+    .where(and(eq(students.currentClassId, classId), eq(students.status, 'active')))
+    .orderBy(asc(students.fullName));
+
+  return direct.map((s) => ({
+    student: s,
+    enrollmentId: null as number | null,
+    pesantrenClass: s.pesantrenClass || 'IV (Empat)',
+  }));
+}
+
+export async function recalculateClassAutoRankings(
+  classId: number,
+  semesterId: number,
+  actorProfileId?: number | null,
+  markReverifyIfLocked = false
+) {
+  const semRow = (await db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1))[0];
+  if (!semRow) return;
+
+  const classSubjs = await getClassSubjectsOrdered(classId);
+  const requiredSubjectIds = classSubjs.filter((s) => s.isRequired).map((s) => s.subjectId);
+  const classStudents = await getClassStudentsForYear(classId, semRow.academicYearId);
+  const studentIds = classStudents.map((s) => s.student.id);
+  if (studentIds.length === 0) return;
+
+  const allGrades = await db
+    .select()
+    .from(grades)
+    .where(and(eq(grades.semesterId, semesterId), inArray(grades.studentId, studentIds)));
+
+  const gradesByStudent = new Map<number, typeof allGrades>();
+  for (const g of allGrades) {
+    const arr = gradesByStudent.get(g.studentId) || [];
+    arr.push(g);
+    gradesByStudent.set(g.studentId, arr);
+  }
+
+  // Previous semester (Semester 1 of same year) for Semester 2 progression
+  let prevRankByStudent = new Map<number, { rank: number | null; total: number }>();
+  if (semRow.number === 2) {
+    const prevSem = (
+      await db
+        .select()
+        .from(semesters)
+        .where(and(eq(semesters.academicYearId, semRow.academicYearId), eq(semesters.number, 1)))
+        .limit(1)
+    )[0];
+    if (prevSem) {
+      const prevRanks = await db
+        .select()
+        .from(rankings)
+        .where(and(eq(rankings.semesterId, prevSem.id), inArray(rankings.studentId, studentIds)));
+      for (const pr of prevRanks) {
+        prevRankByStudent.set(pr.studentId, {
+          rank: pr.officialRank ?? pr.autoRank,
+          total: pr.totalParticipants,
+        });
+      }
+    }
+  }
+
+  const appSettings = await getAppSettings();
+
+  const candidates = classStudents.map(({ student }) => {
+    const stGrades = gradesByStudent.get(student.id) || [];
+    const bySubj = new Map(stGrades.map((g) => [g.subjectId, g]));
+    const evalGrades = classSubjs.map((cs) => {
+      const g = bySubj.get(cs.subjectId);
+      return {
+        subjectId: cs.subjectId,
+        score: g?.score ?? null,
+        isNotApplicable: g?.isNotApplicable ?? false,
+      };
+    });
+    const { rawAverage } = calculateValidAverage(evalGrades, {
+      method: appSettings.averageMethod,
+      subjectWeights: appSettings.subjectWeights,
+    });
+    const completedRequired = requiredSubjectIds.filter((sid) => {
+      const g = bySubj.get(sid);
+      return g && (g.isNotApplicable || g.score !== null);
+    }).length;
+    const isComplete =
+      requiredSubjectIds.length > 0 && completedRequired >= requiredSubjectIds.length;
+    const completedTotal = classSubjs.filter((cs) => {
+      const g = bySubj.get(cs.subjectId);
+      return g && (g.isNotApplicable || g.score !== null);
+    }).length;
+
+    return {
+      studentId: student.id,
+      rawAverage,
+      isComplete,
+      completedTotal,
+      totalSubjects: classSubjs.length,
+    };
+  });
+
+  const computedMap = computeCompetitionRankings(candidates);
+
+  const existingRankings = await db
+    .select()
+    .from(rankings)
+    .where(and(eq(rankings.classId, classId), eq(rankings.semesterId, semesterId)));
+  const existingRankMap = new Map(existingRankings.map((r) => [r.studentId, r]));
+
+  const existingRCs = await db
+    .select()
+    .from(reportCards)
+    .where(and(eq(reportCards.semesterId, semesterId), inArray(reportCards.studentId, studentIds)));
+  const existingRCMap = new Map(existingRCs.map((rc) => [rc.studentId, rc]));
+
+  const now = new Date();
+  const rankRowsToUpsert: Array<typeof rankings.$inferInsert> = [];
+  const rcRowsToUpsert: Array<typeof reportCards.$inferInsert> = [];
+
+  for (const cand of candidates) {
+    const comp = computedMap.get(cand.studentId)!;
+    const existing = existingRankMap.get(cand.studentId);
+    const prev = prevRankByStudent.get(cand.studentId) ?? null;
+
+    // Never overwrite manual ranking when method is manual or auto_edited!
+    const keepManual =
+      existing && (existing.method === 'manual' || existing.method === 'auto_edited');
+    const officialRank = keepManual ? existing.officialRank : comp.autoRank;
+    const progress = generateRankProgressText(
+      officialRank,
+      prev?.rank ?? null,
+      comp.totalParticipants,
+      prev?.total ?? null
+    );
+
+    // Keep manually edited progressText if existing was manual and had custom text
+    const finalProgressText =
+      keepManual && existing.progressText ? existing.progressText : progress.text;
+
+    rankRowsToUpsert.push({
+      studentId: cand.studentId,
+      classId,
+      semesterId,
+      averageScore: cand.rawAverage,
+      autoRank: comp.autoRank,
+      manualRank: keepManual ? existing.manualRank : null,
+      officialRank,
+      method: keepManual ? existing.method : 'auto',
+      totalParticipants: comp.totalParticipants,
+      prevSemesterRank: prev?.rank ?? null,
+      prevTotalParticipants: prev?.total ?? null,
+      rankDelta: progress.delta,
+      progressText: finalProgressText,
+      manualReason: existing?.manualReason ?? '',
+      isSharedRank: existing?.isSharedRank ?? false,
+      updatedById: actorProfileId ?? existing?.updatedById ?? null,
+      isFinalized: existing?.isFinalized ?? false,
+      needsReverification:
+        markReverifyIfLocked && (existing?.isFinalized || keepManual)
+          ? true
+          : existing?.needsReverification ?? false,
+      updatedAt: now,
+    });
+
+    // Update report_cards summary status
+    const rc = existingRCMap.get(cand.studentId);
+    const isAlreadyFinalized = rc?.status === 'sudah_difinalisasi' && rc.isLocked;
+    const nextStatus: ReportStatus = isAlreadyFinalized
+      ? 'sudah_difinalisasi'
+      : cand.completedTotal === 0
+      ? 'belum_diisi'
+      : cand.completedTotal < cand.totalSubjects
+      ? 'dalam_pengisian'
+      : 'siap_diverifikasi';
+
+    rcRowsToUpsert.push({
+      studentId: cand.studentId,
+      classId,
+      semesterId,
+      status: nextStatus,
+      averageScore: cand.rawAverage,
+      completedSubjects: cand.completedTotal,
+      totalSubjects: cand.totalSubjects,
+      isLocked: rc?.isLocked ?? false,
+      needsReverification:
+        markReverifyIfLocked && rc?.finalizedAt ? true : rc?.needsReverification ?? false,
+      updatedAt: now,
+    });
+  }
+
+  // Batched SQL upserts (2 queries total instead of 2*N round-trips!)
+  if (rankRowsToUpsert.length > 0) {
+    await db
+      .insert(rankings)
+      .values(rankRowsToUpsert)
+      .onConflictDoUpdate({
+        target: [rankings.studentId, rankings.classId, rankings.semesterId],
+        set: {
+          averageScore: sql`excluded.average_score`,
+          autoRank: sql`excluded.auto_rank`,
+          officialRank: sql`excluded.official_rank`,
+          totalParticipants: sql`excluded.total_participants`,
+          prevSemesterRank: sql`excluded.prev_semester_rank`,
+          prevTotalParticipants: sql`excluded.prev_total_participants`,
+          rankDelta: sql`excluded.rank_delta`,
+          progressText: sql`excluded.progress_text`,
+          needsReverification: sql`excluded.needs_reverification`,
+          updatedAt: sql`excluded.updated_at`,
+        },
+      });
+  }
+
+  if (rcRowsToUpsert.length > 0) {
+    await db
+      .insert(reportCards)
+      .values(rcRowsToUpsert)
+      .onConflictDoUpdate({
+        target: [reportCards.studentId, reportCards.semesterId],
+        set: {
+          classId: sql`excluded.class_id`,
+          status: sql`excluded.status`,
+          averageScore: sql`excluded.average_score`,
+          completedSubjects: sql`excluded.completed_subjects`,
+          totalSubjects: sql`excluded.total_subjects`,
+          needsReverification: sql`excluded.needs_reverification`,
+          updatedAt: sql`excluded.updated_at`,
+        },
+      });
+  }
+}
+
+export async function buildFullReportCard(
+  studentId: number,
+  semesterId: number
+): Promise<FullReportCardDTO | null> {
+  // Immutable finalized report guard: if this report card is locked & has a saved snapshot,
+  // ALWAYS return the frozen snapshot so future settings/template changes NEVER alter old finalized reports.
+  const lockedRc = (
+    await db
+      .select()
+      .from(reportCards)
+      .where(and(eq(reportCards.studentId, studentId), eq(reportCards.semesterId, semesterId)))
+      .limit(1)
+  )[0];
+  if (lockedRc?.isLocked) {
+    const latestVer = (
+      await db
+        .select()
+        .from(reportVersions)
+        .where(eq(reportVersions.reportCardId, lockedRc.id))
+        .orderBy(desc(reportVersions.versionNumber))
+        .limit(1)
+    )[0];
+    if (latestVer?.snapshotJson) {
+      try {
+        const frozen = JSON.parse(latestVer.snapshotJson) as FullReportCardDTO;
+        return {
+          ...frozen,
+          reportStatus: (lockedRc.status as ReportStatus) || 'sudah_difinalisasi',
+          isLocked: true,
+          finalizedAt: lockedRc.finalizedAt ? lockedRc.finalizedAt.toISOString() : frozen.finalizedAt,
+        };
+      } catch {
+        // Fallback to live rebuild only if snapshot JSON is corrupted
+      }
+    }
+  }
+
+  const studentRow = (
+    await db.select().from(students).where(eq(students.id, studentId)).limit(1)
+  )[0];
+  if (!studentRow) return null;
+
+  const semRow = (await db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1))[0];
+  if (!semRow) return null;
+
+  const yearRow = (
+    await db
+      .select()
+      .from(academicYears)
+      .where(eq(academicYears.id, semRow.academicYearId))
+      .limit(1)
+  )[0];
+  if (!yearRow) return null;
+
+  const enrollment = (
+    await db
+      .select()
+      .from(studentEnrollments)
+      .where(
+        and(
+          eq(studentEnrollments.studentId, studentId),
+          eq(studentEnrollments.academicYearId, yearRow.id)
+        )
+      )
+      .limit(1)
+  )[0];
+
+  const classId = enrollment?.classId ?? studentRow.currentClassId;
+  const classRow = classId
+    ? (await db.select().from(classes).where(eq(classes.id, classId)).limit(1))[0]
+    : null;
+
+  // Homeroom teacher name
+  let homeroomTeacherName = 'Wali Kelas';
+  if (classRow) {
+    const hrRow = (
+      await db
+        .select({
+          fullName: teachers.fullName,
+          title: teachers.title,
+        })
+        .from(homeroomAssignments)
+        .innerJoin(teachers, eq(homeroomAssignments.teacherId, teachers.id))
+        .where(
+          and(
+            eq(homeroomAssignments.classId, classRow.id),
+            eq(homeroomAssignments.academicYearId, yearRow.id)
+          )
+        )
+        .limit(1)
+    )[0];
+    if (hrRow) {
+      homeroomTeacherName = `${hrRow.fullName}${hrRow.title ? ', ' + hrRow.title : ''}`;
+    }
+  }
+
+  const classSubjs = classRow
+    ? await getClassSubjectsOrdered(classRow.id)
+    : (await db.select().from(subjects).where(eq(subjects.isActive, true)).orderBy(asc(subjects.displayOrder))).map(
+        (s) => ({ subjectId: s.id, code: s.code, name: s.name, displayOrder: s.displayOrder, isRequired: true })
+      );
+
+  const stGrades = await db
+    .select()
+    .from(grades)
+    .where(and(eq(grades.studentId, studentId), eq(grades.semesterId, semesterId)));
+  const gradeBySubj = new Map(stGrades.map((g) => [g.subjectId, g]));
+
+  const subjectRows = classSubjs.map((cs, index) => {
+    const g = gradeBySubj.get(cs.subjectId);
+    return {
+      no: index + 1,
+      subjectId: cs.subjectId,
+      subjectName: cs.name,
+      score: g?.isNotApplicable ? null : g?.score ?? null,
+      isNotApplicable: g?.isNotApplicable ?? false,
+      predicate: g?.predicate ?? '',
+      competencyText: g?.isNotApplicable ? '' : g?.competencyText ?? '',
+      advice: g?.isNotApplicable ? '' : g?.advice ?? '',
+    };
+  });
+
+  const appSettings = await getAppSettings();
+  const { rawAverage } = calculateValidAverage(subjectRows, {
+    method: appSettings.averageMethod,
+    subjectWeights: appSettings.subjectWeights,
+  });
+
+  const rankRow = classRow
+    ? (
+        await db
+          .select()
+          .from(rankings)
+          .where(
+            and(
+              eq(rankings.studentId, studentId),
+              eq(rankings.classId, classRow.id),
+              eq(rankings.semesterId, semesterId)
+            )
+          )
+          .limit(1)
+      )[0]
+    : null;
+
+  const noteRow = (
+    await db
+      .select()
+      .from(homeroomNotes)
+      .where(and(eq(homeroomNotes.studentId, studentId), eq(homeroomNotes.semesterId, semesterId)))
+      .limit(1)
+  )[0];
+
+  const promoRow =
+    semRow.number === 2
+      ? (
+          await db
+            .select()
+            .from(promotionDecisions)
+            .where(
+              and(
+                eq(promotionDecisions.studentId, studentId),
+                eq(promotionDecisions.semesterId, semesterId)
+              )
+            )
+            .limit(1)
+        )[0]
+      : null;
+
+  const rcRow = lockedRc;
+
+  const cats: GradeCategoryDTO[] = await db
+    .select()
+    .from(gradeCategories)
+    .orderBy(asc(gradeCategories.sortOrder));
+
+  return {
+    student: {
+      id: studentRow.id,
+      fullName: studentRow.fullName,
+      nis: getStudentNis(studentRow) || null,
+      nism: studentRow.nism,
+      nisn: studentRow.nisn,
+      gender: (studentRow.gender as 'L' | 'P') || 'L',
+      birthPlace: studentRow.birthPlace || '',
+      birthDate: studentRow.birthDate || '',
+      currentClassId: classRow?.id ?? studentRow.currentClassId,
+      currentClassName: classRow?.name ?? null,
+      pesantrenClass: enrollment?.pesantrenClass || studentRow.pesantrenClass || classRow?.pesantrenLevel || 'IV (Empat)',
+      parentName: studentRow.parentName || '',
+      parentWhatsapp: studentRow.parentWhatsapp || '',
+      address: studentRow.address || '',
+      photoUrl: studentRow.photoUrl || '',
+      status: (studentRow.status as 'active' | 'inactive' | 'alumni') || 'active',
+      entryYear: studentRow.entryYear ?? 2024,
+      isDemo: studentRow.isDemo,
+    },
+    classInfo: {
+      id: classRow?.id ?? 0,
+      name: classRow?.name ?? '-',
+      genderGroup: (classRow?.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+      pesantrenLevel: enrollment?.pesantrenClass || classRow?.pesantrenLevel || 'IV (Empat)',
+      homeroomTeacherName,
+    },
+    semester: {
+      id: semRow.id,
+      academicYearId: semRow.academicYearId,
+      academicYearName: yearRow.name,
+      number: semRow.number,
+      name: semRow.name,
+      isActive: semRow.isActive,
+      isGradingOpen: semRow.isGradingOpen,
+      reportDate: semRow.reportDate || '29 Desember 2025',
+      reportPlace: semRow.reportPlace || appSettings.institutionName,
+      isDemo: semRow.isDemo,
+    },
+    academicYear: {
+      id: yearRow.id,
+      name: yearRow.name,
+      isActive: yearRow.isActive,
+      startDate: yearRow.startDate,
+      endDate: yearRow.endDate,
+      isDemo: yearRow.isDemo,
+    },
+    subjects: subjectRows,
+    averageScore: rawAverage,
+    ranking: rankRow
+      ? {
+          officialRank: rankRow.officialRank,
+          autoRank: rankRow.autoRank,
+          totalParticipants: rankRow.totalParticipants,
+          prevSemesterRank: rankRow.prevSemesterRank,
+          prevTotalParticipants: rankRow.prevTotalParticipants,
+          rankDelta: rankRow.rankDelta,
+          progressText: rankRow.progressText || '',
+          method: (rankRow.method as RankingMethod) || 'auto',
+        }
+      : null,
+    homeroomNote: noteRow?.noteText || '',
+    promotion:
+      semRow.number === 2 && promoRow
+        ? {
+            status: (promoRow.status as PromotionStatus) || 'belum_diputuskan',
+            targetClassName: promoRow.targetClassName || '',
+            reportNote: promoRow.reportNote || '',
+            isApproved: promoRow.isApproved,
+          }
+        : null,
+    reportStatus: (rcRow?.status as ReportStatus) || 'belum_diisi',
+    isLocked: rcRow?.isLocked ?? false,
+    finalizedAt: rcRow?.finalizedAt ? rcRow.finalizedAt.toISOString() : null,
+    gradeCategories: cats,
+    settings: appSettings,
+  };
+}
+
+/**
+ * Zero-N+1 batched builder for whole-class PDF downloads (scales cleanly to 500+ students).
+ */
+export async function buildBulkFullReportCards(
+  studentIds: number[],
+  semesterId: number
+): Promise<FullReportCardDTO[]> {
+  if (studentIds.length === 0) return [];
+
+  const semRow = (await db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1))[0];
+  if (!semRow) return [];
+
+  const [
+    yearRows,
+    stuRows,
+    enrRows,
+    clsRows,
+    haRows,
+    tRows,
+    csRows,
+    subjRows,
+    gradeRows,
+    rankRows,
+    noteRows,
+    promoRows,
+    rcRows,
+    cats,
+    appSettings,
+  ] = await Promise.all([
+    db.select().from(academicYears).where(eq(academicYears.id, semRow.academicYearId)).limit(1),
+    db.select().from(students).where(inArray(students.id, studentIds)),
+    db
+      .select()
+      .from(studentEnrollments)
+      .where(
+        and(
+          inArray(studentEnrollments.studentId, studentIds),
+          eq(studentEnrollments.academicYearId, semRow.academicYearId)
+        )
+      ),
+    db.select().from(classes),
+    db.select().from(homeroomAssignments).where(eq(homeroomAssignments.academicYearId, semRow.academicYearId)),
+    db.select().from(teachers),
+    db.select().from(classSubjects).orderBy(asc(classSubjects.displayOrder)),
+    db.select().from(subjects).where(eq(subjects.isActive, true)).orderBy(asc(subjects.displayOrder)),
+    db
+      .select()
+      .from(grades)
+      .where(and(eq(grades.semesterId, semesterId), inArray(grades.studentId, studentIds))),
+    db
+      .select()
+      .from(rankings)
+      .where(and(eq(rankings.semesterId, semesterId), inArray(rankings.studentId, studentIds))),
+    db
+      .select()
+      .from(homeroomNotes)
+      .where(and(eq(homeroomNotes.semesterId, semesterId), inArray(homeroomNotes.studentId, studentIds))),
+    semRow.number === 2
+      ? db
+          .select()
+          .from(promotionDecisions)
+          .where(
+            and(
+              eq(promotionDecisions.semesterId, semesterId),
+              inArray(promotionDecisions.studentId, studentIds)
+            )
+          )
+      : Promise.resolve([]),
+    db
+      .select()
+      .from(reportCards)
+      .where(and(eq(reportCards.semesterId, semesterId), inArray(reportCards.studentId, studentIds))),
+    db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
+    getAppSettings(),
+  ]);
+
+  const yearRow = yearRows[0];
+  if (!yearRow) return [];
+
+  const stuMap = new Map(stuRows.map((s) => [s.id, s]));
+  const enrMap = new Map(enrRows.map((e) => [e.studentId, e]));
+  const clsMap = new Map(clsRows.map((c) => [c.id, c]));
+  const teacherMap = new Map(tRows.map((t) => [t.id, t]));
+  const hrByClass = new Map(haRows.map((h) => [h.classId, teacherMap.get(h.teacherId)]));
+  const subjMap = new Map(subjRows.map((s) => [s.id, s]));
+  const noteMap = new Map(noteRows.map((n) => [n.studentId, n]));
+  const promoMap = new Map(promoRows.map((p) => [p.studentId, p]));
+  const rcMap = new Map(rcRows.map((r) => [r.studentId, r]));
+
+  // Load frozen snapshots for locked report cards so finalized reports remain 100% immutable
+  const lockedRcIds = rcRows.filter((r) => r.isLocked).map((r) => r.id);
+  const frozenByRcId = new Map<number, FullReportCardDTO>();
+  if (lockedRcIds.length > 0) {
+    const verRows = await db
+      .select()
+      .from(reportVersions)
+      .where(inArray(reportVersions.reportCardId, lockedRcIds))
+      .orderBy(desc(reportVersions.versionNumber));
+    for (const vr of verRows) {
+      if (frozenByRcId.has(vr.reportCardId)) continue;
+      try {
+        frozenByRcId.set(vr.reportCardId, JSON.parse(vr.snapshotJson) as FullReportCardDTO);
+      } catch {
+        // skip corrupted snapshot
+      }
+    }
+  }
+
+  const gradesByStudent = new Map<number, Map<number, (typeof gradeRows)[number]>>();
+  for (const g of gradeRows) {
+    let m = gradesByStudent.get(g.studentId);
+    if (!m) {
+      m = new Map();
+      gradesByStudent.set(g.studentId, m);
+    }
+    m.set(g.subjectId, g);
+  }
+
+  const rankByStudentClass = new Map<string, (typeof rankRows)[number]>();
+  for (const r of rankRows) {
+    rankByStudentClass.set(`${r.studentId}:${r.classId}`, r);
+  }
+
+  const results: FullReportCardDTO[] = [];
+  for (const sid of studentIds) {
+    const rcRow = rcMap.get(sid);
+    if (rcRow?.isLocked) {
+      const frozen = frozenByRcId.get(rcRow.id);
+      if (frozen) {
+        results.push({
+          ...frozen,
+          reportStatus: (rcRow.status as ReportStatus) || 'sudah_difinalisasi',
+          isLocked: true,
+          finalizedAt: rcRow.finalizedAt ? rcRow.finalizedAt.toISOString() : frozen.finalizedAt,
+        });
+        continue;
+      }
+    }
+
+    const studentRow = stuMap.get(sid);
+    if (!studentRow) continue;
+    const enrollment = enrMap.get(sid);
+    const classId = enrollment?.classId ?? studentRow.currentClassId;
+    const classRow = classId ? clsMap.get(classId) ?? null : null;
+    const hrTeacher = classRow ? hrByClass.get(classRow.id) : null;
+    const homeroomTeacherName = hrTeacher
+      ? `${hrTeacher.fullName}${hrTeacher.title ? ', ' + hrTeacher.title : ''}`
+      : 'Wali Kelas';
+
+    const mappedCS = classRow ? csRows.filter((cs) => cs.classId === classRow.id && subjMap.has(cs.subjectId)) : [];
+    const orderedSubjs =
+      mappedCS.length > 0
+        ? mappedCS.map((cs) => subjMap.get(cs.subjectId)!)
+        : subjRows;
+
+    const stGradeMap = gradesByStudent.get(sid) || new Map();
+    const subjectRows = orderedSubjs.map((subj, idx) => {
+      const g = stGradeMap.get(subj.id);
+      return {
+        no: idx + 1,
+        subjectId: subj.id,
+        subjectName: subj.name,
+        score: g?.isNotApplicable ? null : g?.score ?? null,
+        isNotApplicable: g?.isNotApplicable ?? false,
+        predicate: g?.predicate ?? '',
+        competencyText: g?.isNotApplicable ? '' : g?.competencyText ?? '',
+        advice: g?.isNotApplicable ? '' : g?.advice ?? '',
+      };
+    });
+
+    const { rawAverage } = calculateValidAverage(subjectRows, {
+      method: appSettings.averageMethod,
+      subjectWeights: appSettings.subjectWeights,
+    });
+    const rankRow = classRow ? rankByStudentClass.get(`${sid}:${classRow.id}`) ?? null : null;
+    const noteRow = noteMap.get(sid);
+    const promoRow = promoMap.get(sid);
+
+    results.push({
+      student: {
+        id: studentRow.id,
+        fullName: studentRow.fullName,
+        nis: getStudentNis(studentRow) || null,
+        nism: studentRow.nism,
+        nisn: studentRow.nisn,
+        gender: (studentRow.gender as 'L' | 'P') || 'L',
+        birthPlace: studentRow.birthPlace || '',
+        birthDate: studentRow.birthDate || '',
+        currentClassId: classRow?.id ?? studentRow.currentClassId,
+        currentClassName: classRow?.name ?? null,
+        pesantrenClass:
+          enrollment?.pesantrenClass || studentRow.pesantrenClass || classRow?.pesantrenLevel || 'IV (Empat)',
+        parentName: studentRow.parentName || '',
+        parentWhatsapp: studentRow.parentWhatsapp || '',
+        address: studentRow.address || '',
+        photoUrl: studentRow.photoUrl || '',
+        status: (studentRow.status as 'active' | 'inactive' | 'alumni') || 'active',
+        entryYear: studentRow.entryYear ?? 2024,
+        isDemo: studentRow.isDemo,
+      },
+      classInfo: {
+        id: classRow?.id ?? 0,
+        name: classRow?.name ?? '-',
+        genderGroup: (classRow?.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+        pesantrenLevel: enrollment?.pesantrenClass || classRow?.pesantrenLevel || 'IV (Empat)',
+        homeroomTeacherName,
+      },
+      semester: {
+        id: semRow.id,
+        academicYearId: semRow.academicYearId,
+        academicYearName: yearRow.name,
+        number: semRow.number,
+        name: semRow.name,
+        isActive: semRow.isActive,
+        isGradingOpen: semRow.isGradingOpen,
+        reportDate: semRow.reportDate || '29 Desember 2025',
+        reportPlace: semRow.reportPlace || appSettings.institutionName,
+        isDemo: semRow.isDemo,
+      },
+      academicYear: {
+        id: yearRow.id,
+        name: yearRow.name,
+        isActive: yearRow.isActive,
+        startDate: yearRow.startDate,
+        endDate: yearRow.endDate,
+        isDemo: yearRow.isDemo,
+      },
+      subjects: subjectRows,
+      averageScore: rawAverage,
+      ranking: rankRow
+        ? {
+            officialRank: rankRow.officialRank,
+            autoRank: rankRow.autoRank,
+            totalParticipants: rankRow.totalParticipants,
+            prevSemesterRank: rankRow.prevSemesterRank,
+            prevTotalParticipants: rankRow.prevTotalParticipants,
+            rankDelta: rankRow.rankDelta,
+            progressText: rankRow.progressText || '',
+            method: (rankRow.method as RankingMethod) || 'auto',
+          }
+        : null,
+      homeroomNote: noteRow?.noteText || '',
+      promotion:
+        semRow.number === 2 && promoRow
+          ? {
+              status: (promoRow.status as PromotionStatus) || 'belum_diputuskan',
+              targetClassName: promoRow.targetClassName || '',
+              reportNote: promoRow.reportNote || '',
+              isApproved: promoRow.isApproved,
+            }
+          : null,
+      reportStatus: (rcRow?.status as ReportStatus) || 'belum_diisi',
+      isLocked: rcRow?.isLocked ?? false,
+      finalizedAt: rcRow?.finalizedAt ? rcRow.finalizedAt.toISOString() : null,
+      gradeCategories: cats as GradeCategoryDTO[],
+      settings: appSettings,
+    });
+  }
+
+  return results;
+}

@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "E-RAPOR PQPS — Pondok Qur'an Para Sahabat",
+  "short_name": "E-RAPOR PQPS",
+  "description": "Sistem Informasi Rapor Santri Pondok Qur'an Para Sahabat. Mencintai Allah dan Rasul Sekokoh Para Sahabat.",
+  "theme_color": "#0B4F35",
+  "background_color": "#F7F9F8",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "start_url": "/",
+  "scope": "/",
+  "lang": "id",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

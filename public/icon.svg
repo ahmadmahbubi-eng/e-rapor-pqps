@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#0B4F35"/>
+  <rect x="28" y="28" width="456" height="456" rx="76" fill="none" stroke="#C59B27" stroke-width="10" stroke-opacity="0.7"/>
+  <path d="M120 320 C175 292 222 308 256 346 C290 308 337 292 392 320 L392 356 C337 328 290 344 256 382 C222 344 175 328 120 356 Z" fill="#C59B27"/>
+  <path d="M148 254 L224 134 L256 134 L180 254 Z" fill="#FFFFFF"/>
+  <path d="M210 254 L268 162 L308 224 L276 224 L268 210 L240 254 Z" fill="#D9F0E5"/>
+  <text x="256" y="438" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="44" fill="#FFFFFF" letter-spacing="4">PQPS</text>
+</svg>

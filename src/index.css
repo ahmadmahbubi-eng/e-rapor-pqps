@@ -1,0 +1,115 @@
+@import "tailwindcss";
+
+:root {
+  --pqps-primary: #0B4F35;
+  --pqps-primary-dark: #073825;
+  --pqps-primary-soft: #EBF4F0;
+  --pqps-gold: #B88B22;
+  --pqps-gold-soft: #FBF6E8;
+  --pqps-canvas: #F6F8F7;
+  --pqps-surface: #FFFFFF;
+  --pqps-border: #E2E8E5;
+  --pqps-ink: #111815;
+  --pqps-muted: #55665F;
+}
+
+@layer base {
+  body {
+    font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: var(--pqps-canvas);
+    color: var(--pqps-ink);
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #CBD5D0;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #9EB0A8;
+}
+
+/* Print Styles for Exact F4 (210mm x 330mm) Single-Page Report Cards */
+@media print {
+  @page {
+    size: 210mm 330mm;
+    margin: 0;
+  }
+
+  html,
+  body {
+    background: #FFFFFF !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 210mm !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .no-print,
+  aside,
+  header,
+  nav {
+    display: none !important;
+  }
+
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: none !important;
+  }
+
+  .print-only-container {
+    display: block !important;
+    position: static !important;
+    width: 210mm !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #FFFFFF !important;
+  }
+
+  .f4-sheet {
+    width: 210mm !important;
+    min-height: 330mm !important;
+    max-height: 330mm !important;
+    margin: 0 !important;
+    padding: 10mm 13mm 9mm 13mm !important;
+    box-shadow: none !important;
+    border: none !important;
+    page-break-after: always !important;
+    break-after: page !important;
+    overflow: hidden !important;
+  }
+
+  .f4-sheet:last-child {
+    page-break-after: auto !important;
+    break-after: auto !important;
+  }
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

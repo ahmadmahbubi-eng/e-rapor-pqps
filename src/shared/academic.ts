@@ -1,6 +1,6 @@
 import type { AppSettings, CompetencyTemplateDTO, FullReportCardDTO, GradeCategoryDTO } from './types.ts';
 
-export const APP_VERSION = '1.3.0';
+export const APP_VERSION = '1.3.1';
 
 export const DEFAULT_SUBJECTS_PQPS = [
   { code: 'BAR', name: 'Bahasa Arab', displayOrder: 1 },

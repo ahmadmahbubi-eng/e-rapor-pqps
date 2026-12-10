@@ -14,6 +14,22 @@
       "destination": "/api/index"
     },
     {
+      "source": "/(.*\\.env.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/(.*\\.git.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/src/(.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/(package\\.json|package-lock\\.json|tsconfig\\.json|vercel\\.json|server\\.ts|wp-login\\.php|xmlrpc\\.php|phpinfo\\.php)",
+      "destination": "/api/index"
+    },
+    {
       "source": "/((?!api/|assets/|icons/|sw\\.js|manifest\\.webmanifest|favicon\\.ico).*)",
       "destination": "/index.html"
     }

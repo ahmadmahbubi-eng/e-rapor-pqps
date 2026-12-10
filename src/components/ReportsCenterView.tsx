@@ -129,6 +129,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
   const [promotions, setPromotions] = useState<PromotionDTO[]>([]);
   const [notesDraft, setNotesDraft] = useState<Record<number, string>>({});
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -245,6 +246,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
       return;
     }
     setLoading(true);
+    setLoadError(null);
     try {
       const qs = new URLSearchParams({
         semesterId: String(effectiveSemester.id),
@@ -276,7 +278,9 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
         }
       }
     } catch (err) {
-      showToast('error', err instanceof ApiError ? err.message : 'Gagal memuat data rapor.');
+      const msg = err instanceof ApiError ? err.message : 'Gagal memuat data rapor dari server.';
+      setLoadError(msg);
+      showToast('error', msg);
     } finally {
       setLoading(false);
     }
@@ -924,6 +928,20 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-[#55665F]">
                       Memuat rekap rapor...
+                    </td>
+                  </tr>
+                ) : loadError ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center space-y-2.5">
+                      <p className="text-sm font-bold text-red-700">Gagal memuat data rapor</p>
+                      <p className="text-xs text-red-600 max-w-md mx-auto">{loadError}</p>
+                      <button
+                        type="button"
+                        onClick={() => loadTabData()}
+                        className="h-9 px-4 rounded-xl bg-[#0B4F35] text-white text-xs font-semibold hover:bg-[#073825]"
+                      >
+                        Coba Muat Ulang
+                      </button>
                     </td>
                   </tr>
                 ) : reports.length === 0 ? (

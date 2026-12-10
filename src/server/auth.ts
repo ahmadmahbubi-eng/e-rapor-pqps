@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { eq, and, asc, isNull, gt } from 'drizzle-orm';
+import { eq, and, asc, isNull, gt, inArray } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   profiles,
@@ -273,6 +273,19 @@ export async function revokeAllProfileSessions(profileId: number): Promise<void>
     .update(userSessions)
     .set({ revokedAt: new Date() })
     .where(and(eq(userSessions.profileId, profileId), isNull(userSessions.revokedAt)));
+}
+
+export async function revokeAllProfileSessionsBulk(profileIds: number[]): Promise<void> {
+  const uniqueIds = Array.from(new Set(profileIds.filter((id) => Number.isInteger(id) && id > 0)));
+  if (uniqueIds.length === 0) return;
+  const now = new Date();
+  for (let i = 0; i < uniqueIds.length; i += 200) {
+    const chunk = uniqueIds.slice(i, i + 200);
+    await db
+      .update(userSessions)
+      .set({ revokedAt: now })
+      .where(and(inArray(userSessions.profileId, chunk), isNull(userSessions.revokedAt)));
+  }
 }
 
 export async function ensureSuperAdminMigration(): Promise<void> {

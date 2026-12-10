@@ -89,6 +89,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
   const [genderTab, setGenderTab] = useState<GenderGroup>('L');
   const [students, setStudents] = useState<StudentDTO[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [classFilter, setClassFilter] = useState('0');
   const [statusFilter, setStatusFilter] = useState('active');
@@ -158,6 +159,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
 
   const loadStudents = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const qs = new URLSearchParams();
       qs.set('gender', genderTab);
@@ -170,9 +172,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
       setSelectAllFiltered(false);
       setPage(1);
     } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Gagal memuat data santri dari server.';
+      setLoadError(msg);
       setBanner({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Gagal memuat data santri.',
+        text: msg,
       });
     } finally {
       setLoading(false);
@@ -861,6 +865,20 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
                 <tr>
                   <td colSpan={isAdmin ? 8 : 7} className="py-10 text-center text-xs text-[#55665F]">
                     Memuat data santri...
+                  </td>
+                </tr>
+              ) : loadError ? (
+                <tr>
+                  <td colSpan={isAdmin ? 8 : 7} className="py-10 text-center space-y-2.5">
+                    <p className="text-sm font-bold text-red-700">Gagal memuat data santri</p>
+                    <p className="text-xs text-red-600 max-w-md mx-auto">{loadError}</p>
+                    <button
+                      type="button"
+                      onClick={() => loadStudents()}
+                      className="h-9 px-4 rounded-xl bg-[#0B4F35] text-white text-xs font-semibold hover:bg-[#073825]"
+                    >
+                      Coba Muat Ulang
+                    </button>
                   </td>
                 </tr>
               ) : pageStudents.length === 0 ? (

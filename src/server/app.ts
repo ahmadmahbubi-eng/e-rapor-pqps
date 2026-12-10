@@ -9,6 +9,36 @@ import { APP_VERSION } from '../shared/academic.ts';
 
 let cachedApp: express.Express | null = null;
 
+const BLOCKED_PATH_PATTERNS = [
+  /(^|\/)\.env(\.|$)/i,
+  /(^|\/)\.git(\/|$)/i,
+  /(^|\/)\.(svn|hg|htaccess|htpasswd|ds_store|npmrc|dockerignore)(\/|$)/i,
+  /(^|\/)api\/src(\/|$)/i,
+  /(^|\/)(package(-lock)?\.json|tsconfig\.json|vercel\.json|server\.ts|drizzle\.config\.[a-z]+|composer\.json)(\/|$)/i,
+  /(^|\/)(wp-login\.php|wp-admin|wp-config\.php|xmlrpc\.php|phpinfo\.php|phpmyadmin)(\/|$)/i,
+  /\.\.[/\\]/,
+  /%2e%2e/i,
+];
+
+export function isBlockedSensitivePath(rawPath: string): boolean {
+  if (!rawPath) return false;
+  let decoded = rawPath;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    // Malformed percent-encoding on a probe path should be rejected safely
+    return true;
+  }
+  const normalized = decoded.split('?')[0].replace(/\\/g, '/');
+  if (
+    (process.env.NODE_ENV === 'production' || process.env.VERCEL === '1') &&
+    /^\/src(\/|$)/i.test(normalized)
+  ) {
+    return true;
+  }
+  return BLOCKED_PATH_PATTERNS.some((re) => re.test(normalized));
+}
+
 /**
  * Creates a reusable Express application compatible with both:
  * 1. Persistent Node.js server (server.ts — AI Studio / Cloud Run / VPS)
@@ -20,6 +50,17 @@ export function createExpressApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
+
+  // Block automated scanner probes for .env, .git, source files, and path traversal immediately
+  // before body parsing, auth, DB access, or SPA fallback.
+  app.use((req, res, next) => {
+    if (isBlockedSensitivePath(req.originalUrl || req.path)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.status(404).json({ error: 'Not found' });
+    }
+    next();
+  });
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');

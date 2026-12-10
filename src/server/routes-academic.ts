@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { Router } from 'express';
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   academicYears,
@@ -377,91 +377,111 @@ academicRouter.post('/grades/batch', requireAuth, async (req: AuthRequest, res) 
       db.select().from(subjects).where(eq(subjects.id, subjectId)).limit(1),
     ]);
 
-    let savedCount = 0;
-    const skippedLocked: number[] = [];
-
     const classMemberIds = !isAdminLikeRole(req.activeRole)
       ? await getClassMemberIds(classId, sem.academicYearId)
       : null;
 
-    for (const item of items) {
-      const studentId = Number(item.studentId);
-      if (!studentId) continue;
-      if (classMemberIds && !classMemberIds.has(studentId)) {
-        return res.status(403).json({ error: 'Terdapat santri yang bukan anggota kelas yang dipilih.' });
-      }
+    const candidateStudentIds: number[] = Array.from(
+      new Set<number>(
+        items
+          .map((it: { studentId?: unknown }) => Number(it?.studentId || 0))
+          .filter((id: number) => Number.isInteger(id) && id > 0)
+      )
+    );
 
-      const rc = (
-        await db
-          .select()
+    if (classMemberIds) {
+      for (const sid of candidateStudentIds) {
+        if (!classMemberIds.has(sid)) {
+          return res.status(403).json({ error: 'Terdapat santri yang bukan anggota kelas yang dipilih.' });
+        }
+      }
+    }
+
+    let savedCount = 0;
+    const skippedLocked: number[] = [];
+
+    if (candidateStudentIds.length > 0) {
+      // Prefetch report_cards & existing grades in 2 queries instead of 2*N queries!
+      const [rcRows, existingGradeRows] = await Promise.all([
+        db
+          .select({ studentId: reportCards.studentId, isLocked: reportCards.isLocked })
           .from(reportCards)
-          .where(and(eq(reportCards.studentId, studentId), eq(reportCards.semesterId, semesterId)))
-          .limit(1)
-      )[0];
-      if (rc?.isLocked && !isAdminLikeRole(req.activeRole)) {
-        skippedLocked.push(studentId);
-        continue;
-      }
-
-      const isNotApplicable = Boolean(item.isNotApplicable);
-      const rawScore =
-        item.score === '' || item.score === null || item.score === undefined
-          ? null
-          : Number(item.score);
-      if (!isNotApplicable && rawScore !== null && (rawScore < 0 || rawScore > 100 || !Number.isFinite(rawScore))) {
-        continue;
-      }
-
-      const finalScore = isNotApplicable || rawScore === null ? null : Math.round(rawScore);
-      const requestedMethod: CompetencyMethod | undefined =
-        item.competencyMethod === 'manual' ||
-        item.competencyMethod === 'auto_edited' ||
-        item.competencyMethod === 'auto'
-          ? item.competencyMethod
-          : undefined;
-
-      const autoGen = generateCompetencyText(
-        finalScore,
-        subjectId,
-        subjRow[0]?.name || 'Mapel',
-        cats as GradeCategoryDTO[],
-        tpls as CompetencyTemplateDTO[]
-      );
-
-      const existing = (
-        await db
+          .where(
+            and(
+              inArray(reportCards.studentId, candidateStudentIds),
+              eq(reportCards.semesterId, semesterId)
+            )
+          ),
+        db
           .select()
           .from(grades)
           .where(
             and(
-              eq(grades.studentId, studentId),
+              inArray(grades.studentId, candidateStudentIds),
               eq(grades.subjectId, subjectId),
               eq(grades.semesterId, semesterId)
             )
-          )
-          .limit(1)
-      )[0];
+          ),
+      ]);
 
-      const preserveManual =
-        !isNotApplicable &&
-        requestedMethod === undefined &&
-        existing &&
-        (existing.competencyMethod === 'manual' || existing.competencyMethod === 'auto_edited') &&
-        Boolean(existing.competencyText);
-      const method: CompetencyMethod = preserveManual
-        ? (existing!.competencyMethod as CompetencyMethod)
-        : requestedMethod ?? 'auto';
-      const finalComp = isNotApplicable
-        ? ''
-        : preserveManual
-        ? existing!.competencyText || ''
-        : method === 'auto'
-        ? autoGen.text
-        : String(item.competencyText || '').trim() || existing?.competencyText || autoGen.text;
+      const lockedStudentSet = new Set(rcRows.filter((r) => r.isLocked).map((r) => r.studentId));
+      const existingByStudent = new Map(existingGradeRows.map((g) => [g.studentId, g]));
+      const now = new Date();
+      const upsertByStudent = new Map<number, typeof grades.$inferInsert>();
 
-      await db
-        .insert(grades)
-        .values({
+      for (const item of items) {
+        const studentId = Number(item.studentId);
+        if (!studentId) continue;
+
+        if (lockedStudentSet.has(studentId) && !isAdminLikeRole(req.activeRole)) {
+          skippedLocked.push(studentId);
+          continue;
+        }
+
+        const isNotApplicable = Boolean(item.isNotApplicable);
+        const rawScore =
+          item.score === '' || item.score === null || item.score === undefined
+            ? null
+            : Number(item.score);
+        if (!isNotApplicable && rawScore !== null && (rawScore < 0 || rawScore > 100 || !Number.isFinite(rawScore))) {
+          continue;
+        }
+
+        const finalScore = isNotApplicable || rawScore === null ? null : Math.round(rawScore);
+        const requestedMethod: CompetencyMethod | undefined =
+          item.competencyMethod === 'manual' ||
+          item.competencyMethod === 'auto_edited' ||
+          item.competencyMethod === 'auto'
+            ? item.competencyMethod
+            : undefined;
+
+        const autoGen = generateCompetencyText(
+          finalScore,
+          subjectId,
+          subjRow[0]?.name || 'Mapel',
+          cats as GradeCategoryDTO[],
+          tpls as CompetencyTemplateDTO[]
+        );
+
+        const existing = existingByStudent.get(studentId);
+        const preserveManual =
+          !isNotApplicable &&
+          requestedMethod === undefined &&
+          existing &&
+          (existing.competencyMethod === 'manual' || existing.competencyMethod === 'auto_edited') &&
+          Boolean(existing.competencyText);
+        const method: CompetencyMethod = preserveManual
+          ? (existing!.competencyMethod as CompetencyMethod)
+          : requestedMethod ?? 'auto';
+        const finalComp = isNotApplicable
+          ? ''
+          : preserveManual
+          ? existing!.competencyText || ''
+          : method === 'auto'
+          ? autoGen.text
+          : String(item.competencyText || '').trim() || existing?.competencyText || autoGen.text;
+
+        upsertByStudent.set(studentId, {
           studentId,
           subjectId,
           classId,
@@ -477,23 +497,32 @@ academicRouter.post('/grades/batch', requireAuth, async (req: AuthRequest, res) 
           isLocked: false,
           version: existing ? existing.version + 1 : 1,
           isDemo: existing?.isDemo ?? false,
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: [grades.studentId, grades.subjectId, grades.semesterId],
-          set: {
-            score: finalScore,
-            isNotApplicable,
-            predicate: isNotApplicable || finalScore === null ? '' : autoGen.predicate,
-            competencyText: finalComp,
-            competencyMethod: method,
-            advice: isNotApplicable ? '' : String(item.advice || '').trim(),
-            updatedById: req.session!.profileId,
-            version: existing ? existing.version + 1 : 1,
-            updatedAt: new Date(),
-          },
+          updatedAt: now,
         });
-      savedCount++;
+      }
+
+      const gradePayloads = Array.from(upsertByStudent.values());
+      for (let i = 0; i < gradePayloads.length; i += 100) {
+        const chunk = gradePayloads.slice(i, i + 100);
+        await db
+          .insert(grades)
+          .values(chunk)
+          .onConflictDoUpdate({
+            target: [grades.studentId, grades.subjectId, grades.semesterId],
+            set: {
+              score: sql`excluded.score`,
+              isNotApplicable: sql`excluded.is_not_applicable`,
+              predicate: sql`excluded.predicate`,
+              competencyText: sql`excluded.competency_text`,
+              competencyMethod: sql`excluded.competency_method`,
+              advice: sql`excluded.advice`,
+              updatedById: sql`excluded.updated_by_id`,
+              version: sql`excluded.version`,
+              updatedAt: sql`excluded.updated_at`,
+            },
+          });
+      }
+      savedCount = gradePayloads.length;
     }
 
     await recalculateClassAutoRankings(classId, semesterId, req.session!.profileId);
@@ -2053,170 +2082,196 @@ academicRouter.post('/backup/restore', requireAuth, requireRole(['super_admin'])
       }
 
       if (Array.isArray(backup.students)) {
+        const stuMap = new Map<number, typeof students.$inferInsert>();
         for (const st of backup.students) {
           if (!st?.id || !st?.fullName) continue;
           const nisVal = String(st.nis || st.nism || st.nisn || '').trim() || null;
+          stuMap.set(Number(st.id), {
+            id: Number(st.id),
+            fullName: String(st.fullName),
+            nis: nisVal,
+            nism: st.nism ? String(st.nism) : null,
+            nisn: st.nisn ? String(st.nisn) : null,
+            gender: st.gender === 'P' ? 'P' : 'L',
+            birthPlace: String(st.birthPlace || ''),
+            birthDate: String(st.birthDate || ''),
+            currentClassId: st.currentClassId ? Number(st.currentClassId) : null,
+            pesantrenClass: String(st.pesantrenClass || 'IV (Empat)'),
+            parentName: String(st.parentName || ''),
+            parentWhatsapp: String(st.parentWhatsapp || ''),
+            address: String(st.address || ''),
+            entryYear: st.entryYear ? Number(st.entryYear) || 2024 : 2024,
+            status: String(st.status || 'active'),
+            isDemo: Boolean(st.isDemo),
+          });
+        }
+        const stuVals = Array.from(stuMap.values());
+        for (let i = 0; i < stuVals.length; i += 100) {
           await tx
             .insert(students)
-            .values({
-              id: Number(st.id),
-              fullName: String(st.fullName),
-              nis: nisVal,
-              nism: st.nism ? String(st.nism) : null,
-              nisn: st.nisn ? String(st.nisn) : null,
-              gender: st.gender === 'P' ? 'P' : 'L',
-              birthPlace: String(st.birthPlace || ''),
-              birthDate: String(st.birthDate || ''),
-              currentClassId: st.currentClassId ? Number(st.currentClassId) : null,
-              pesantrenClass: String(st.pesantrenClass || 'IV (Empat)'),
-              parentName: String(st.parentName || ''),
-              parentWhatsapp: String(st.parentWhatsapp || ''),
-              address: String(st.address || ''),
-              entryYear: st.entryYear ? Number(st.entryYear) || 2024 : 2024,
-              status: String(st.status || 'active'),
-              isDemo: Boolean(st.isDemo),
-            })
+            .values(stuVals.slice(i, i + 100))
             .onConflictDoUpdate({
               target: students.id,
               set: {
-                fullName: String(st.fullName),
-                nis: nisVal,
-                nism: st.nism ? String(st.nism) : null,
-                nisn: st.nisn ? String(st.nisn) : null,
-                gender: st.gender === 'P' ? 'P' : 'L',
-                currentClassId: st.currentClassId ? Number(st.currentClassId) : null,
-                pesantrenClass: String(st.pesantrenClass || 'IV (Empat)'),
-                parentName: String(st.parentName || ''),
-                parentWhatsapp: String(st.parentWhatsapp || ''),
-                address: String(st.address || ''),
-                status: String(st.status || 'active'),
+                fullName: sql`excluded.full_name`,
+                nis: sql`excluded.nis`,
+                nism: sql`excluded.nism`,
+                nisn: sql`excluded.nisn`,
+                gender: sql`excluded.gender`,
+                currentClassId: sql`excluded.current_class_id`,
+                pesantrenClass: sql`excluded.pesantren_class`,
+                parentName: sql`excluded.parent_name`,
+                parentWhatsapp: sql`excluded.parent_whatsapp`,
+                address: sql`excluded.address`,
+                status: sql`excluded.status`,
               },
             });
-          restored.students++;
         }
+        restored.students = stuVals.length;
       }
 
       if (Array.isArray(backup.teachers)) {
+        const teaMap = new Map<number, typeof teachers.$inferInsert>();
         for (const tea of backup.teachers) {
           if (!tea?.id || !tea?.fullName) continue;
+          teaMap.set(Number(tea.id), {
+            id: Number(tea.id),
+            profileId: null,
+            fullName: String(tea.fullName),
+            title: String(tea.title || ''),
+            teacherCode: tea.teacherCode ? String(tea.teacherCode) : null,
+            gender: tea.gender === 'P' ? 'P' : 'L',
+            phone: String(tea.phone || ''),
+            email: String(tea.email || ''),
+            isActive: tea.isActive !== false,
+            allowPinSetup: Boolean(tea.allowPinSetup),
+            isDemo: Boolean(tea.isDemo),
+          });
+        }
+        const teaVals = Array.from(teaMap.values());
+        for (let i = 0; i < teaVals.length; i += 100) {
           await tx
             .insert(teachers)
-            .values({
-              id: Number(tea.id),
-              profileId: null,
-              fullName: String(tea.fullName),
-              title: String(tea.title || ''),
-              teacherCode: tea.teacherCode ? String(tea.teacherCode) : null,
-              gender: tea.gender === 'P' ? 'P' : 'L',
-              phone: String(tea.phone || ''),
-              email: String(tea.email || ''),
-              isActive: tea.isActive !== false,
-              allowPinSetup: Boolean(tea.allowPinSetup),
-              isDemo: Boolean(tea.isDemo),
-            })
+            .values(teaVals.slice(i, i + 100))
             .onConflictDoUpdate({
               target: teachers.id,
               set: {
-                fullName: String(tea.fullName),
-                title: String(tea.title || ''),
-                gender: tea.gender === 'P' ? 'P' : 'L',
-                phone: String(tea.phone || ''),
-                isActive: tea.isActive !== false,
+                fullName: sql`excluded.full_name`,
+                title: sql`excluded.title`,
+                gender: sql`excluded.gender`,
+                phone: sql`excluded.phone`,
+                isActive: sql`excluded.is_active`,
               },
             });
         }
       }
 
       if (Array.isArray(backup.grades)) {
+        const now = new Date();
+        const gradeMap = new Map<string, typeof grades.$inferInsert>();
         for (const g of backup.grades) {
           if (!g?.studentId || !g?.subjectId || !g?.classId || !g?.semesterId) continue;
+          const k = `${Number(g.studentId)}:${Number(g.subjectId)}:${Number(g.semesterId)}`;
+          gradeMap.set(k, {
+            studentId: Number(g.studentId),
+            subjectId: Number(g.subjectId),
+            classId: Number(g.classId),
+            semesterId: Number(g.semesterId),
+            score: g.score === null || g.score === undefined ? null : Number(g.score),
+            isNotApplicable: Boolean(g.isNotApplicable),
+            predicate: String(g.predicate || ''),
+            competencyText: String(g.competencyText || ''),
+            competencyMethod:
+              g.competencyMethod === 'manual' || g.competencyMethod === 'auto_edited'
+                ? g.competencyMethod
+                : 'auto',
+            advice: String(g.advice || ''),
+            isLocked: Boolean(g.isLocked),
+            version: Number(g.version || 1),
+            isDemo: Boolean(g.isDemo),
+            updatedAt: now,
+          });
+        }
+        const gradeVals = Array.from(gradeMap.values());
+        for (let i = 0; i < gradeVals.length; i += 100) {
           await tx
             .insert(grades)
-            .values({
-              studentId: Number(g.studentId),
-              subjectId: Number(g.subjectId),
-              classId: Number(g.classId),
-              semesterId: Number(g.semesterId),
-              score: g.score === null || g.score === undefined ? null : Number(g.score),
-              isNotApplicable: Boolean(g.isNotApplicable),
-              predicate: String(g.predicate || ''),
-              competencyText: String(g.competencyText || ''),
-              competencyMethod:
-                g.competencyMethod === 'manual' || g.competencyMethod === 'auto_edited'
-                  ? g.competencyMethod
-                  : 'auto',
-              advice: String(g.advice || ''),
-              isLocked: Boolean(g.isLocked),
-              version: Number(g.version || 1),
-              isDemo: Boolean(g.isDemo),
-              updatedAt: new Date(),
-            })
+            .values(gradeVals.slice(i, i + 100))
             .onConflictDoUpdate({
               target: [grades.studentId, grades.subjectId, grades.semesterId],
               set: {
-                score: g.score === null || g.score === undefined ? null : Number(g.score),
-                isNotApplicable: Boolean(g.isNotApplicable),
-                predicate: String(g.predicate || ''),
-                competencyText: String(g.competencyText || ''),
-                competencyMethod:
-                  g.competencyMethod === 'manual' || g.competencyMethod === 'auto_edited'
-                    ? g.competencyMethod
-                    : 'auto',
-                advice: String(g.advice || ''),
-                updatedAt: new Date(),
+                score: sql`excluded.score`,
+                isNotApplicable: sql`excluded.is_not_applicable`,
+                predicate: sql`excluded.predicate`,
+                competencyText: sql`excluded.competency_text`,
+                competencyMethod: sql`excluded.competency_method`,
+                advice: sql`excluded.advice`,
+                updatedAt: sql`excluded.updated_at`,
               },
             });
-          restored.grades++;
         }
+        restored.grades = gradeVals.length;
       }
 
       if (Array.isArray(backup.homeroomNotes)) {
+        const now = new Date();
+        const noteMap = new Map<string, typeof homeroomNotes.$inferInsert>();
         for (const n of backup.homeroomNotes) {
           if (!n?.studentId || !n?.classId || !n?.semesterId) continue;
+          noteMap.set(`${Number(n.studentId)}:${Number(n.semesterId)}`, {
+            studentId: Number(n.studentId),
+            classId: Number(n.classId),
+            semesterId: Number(n.semesterId),
+            noteText: String(n.noteText || ''),
+            updatedAt: now,
+          });
+        }
+        const noteVals = Array.from(noteMap.values());
+        for (let i = 0; i < noteVals.length; i += 100) {
           await tx
             .insert(homeroomNotes)
-            .values({
-              studentId: Number(n.studentId),
-              classId: Number(n.classId),
-              semesterId: Number(n.semesterId),
-              noteText: String(n.noteText || ''),
-              updatedAt: new Date(),
-            })
+            .values(noteVals.slice(i, i + 100))
             .onConflictDoUpdate({
               target: [homeroomNotes.studentId, homeroomNotes.semesterId],
-              set: { noteText: String(n.noteText || ''), updatedAt: new Date() },
+              set: { noteText: sql`excluded.note_text`, updatedAt: sql`excluded.updated_at` },
             });
-          restored.homeroomNotes++;
         }
+        restored.homeroomNotes = noteVals.length;
       }
 
       if (Array.isArray(backup.promotionDecisions)) {
+        const now = new Date();
+        const promoMap = new Map<string, typeof promotionDecisions.$inferInsert>();
         for (const p of backup.promotionDecisions) {
           if (!p?.studentId || !p?.semesterId || !p?.fromClassId) continue;
+          promoMap.set(`${Number(p.studentId)}:${Number(p.semesterId)}`, {
+            studentId: Number(p.studentId),
+            semesterId: Number(p.semesterId),
+            fromClassId: Number(p.fromClassId),
+            status: p.status || 'belum_diputuskan',
+            targetClassName: String(p.targetClassName || ''),
+            reportNote: String(p.reportNote || ''),
+            internalReason: String(p.internalReason || ''),
+            isApproved: Boolean(p.isApproved),
+            updatedAt: now,
+          });
+        }
+        const promoVals = Array.from(promoMap.values());
+        for (let i = 0; i < promoVals.length; i += 100) {
           await tx
             .insert(promotionDecisions)
-            .values({
-              studentId: Number(p.studentId),
-              semesterId: Number(p.semesterId),
-              fromClassId: Number(p.fromClassId),
-              status: p.status || 'belum_diputuskan',
-              targetClassName: String(p.targetClassName || ''),
-              reportNote: String(p.reportNote || ''),
-              internalReason: String(p.internalReason || ''),
-              isApproved: Boolean(p.isApproved),
-              updatedAt: new Date(),
-            })
+            .values(promoVals.slice(i, i + 100))
             .onConflictDoUpdate({
               target: [promotionDecisions.studentId, promotionDecisions.semesterId],
               set: {
-                status: p.status || 'belum_diputuskan',
-                targetClassName: String(p.targetClassName || ''),
-                reportNote: String(p.reportNote || ''),
-                updatedAt: new Date(),
+                status: sql`excluded.status`,
+                targetClassName: sql`excluded.target_class_name`,
+                reportNote: sql`excluded.report_note`,
+                updatedAt: sql`excluded.updated_at`,
               },
             });
-          restored.promotionDecisions++;
         }
+        restored.promotionDecisions = promoVals.length;
       }
     });
 
@@ -2312,104 +2367,120 @@ academicRouter.post('/backup/snapshots/:id/restore', requireAuth, requireRole(['
         }
       }
       if (Array.isArray(backup.students)) {
+        const stuMap = new Map<number, typeof students.$inferInsert>();
         for (const st of backup.students as Array<Record<string, unknown>>) {
           if (!st?.id || !st?.fullName) continue;
           const nisVal = String(st.nis || st.nism || st.nisn || '').trim() || null;
+          stuMap.set(Number(st.id), {
+            id: Number(st.id),
+            fullName: String(st.fullName),
+            nis: nisVal,
+            nism: st.nism ? String(st.nism) : null,
+            nisn: st.nisn ? String(st.nisn) : null,
+            gender: st.gender === 'P' ? 'P' : 'L',
+            birthPlace: String(st.birthPlace || ''),
+            birthDate: String(st.birthDate || ''),
+            currentClassId: st.currentClassId ? Number(st.currentClassId) : null,
+            pesantrenClass: String(st.pesantrenClass || 'IV (Empat)'),
+            parentName: String(st.parentName || ''),
+            parentWhatsapp: String(st.parentWhatsapp || ''),
+            address: String(st.address || ''),
+            entryYear: st.entryYear ? Number(st.entryYear) || 2024 : 2024,
+            status: String(st.status || 'active'),
+            isDemo: Boolean(st.isDemo),
+          });
+        }
+        const stuVals = Array.from(stuMap.values());
+        for (let i = 0; i < stuVals.length; i += 100) {
           await tx
             .insert(students)
-            .values({
-              id: Number(st.id),
-              fullName: String(st.fullName),
-              nis: nisVal,
-              nism: st.nism ? String(st.nism) : null,
-              nisn: st.nisn ? String(st.nisn) : null,
-              gender: st.gender === 'P' ? 'P' : 'L',
-              birthPlace: String(st.birthPlace || ''),
-              birthDate: String(st.birthDate || ''),
-              currentClassId: st.currentClassId ? Number(st.currentClassId) : null,
-              pesantrenClass: String(st.pesantrenClass || 'IV (Empat)'),
-              parentName: String(st.parentName || ''),
-              parentWhatsapp: String(st.parentWhatsapp || ''),
-              address: String(st.address || ''),
-              entryYear: st.entryYear ? Number(st.entryYear) || 2024 : 2024,
-              status: String(st.status || 'active'),
-              isDemo: Boolean(st.isDemo),
-            })
+            .values(stuVals.slice(i, i + 100))
             .onConflictDoUpdate({
               target: students.id,
               set: {
-                fullName: String(st.fullName),
-                nis: nisVal,
-                status: String(st.status || 'active'),
-                currentClassId: st.currentClassId ? Number(st.currentClassId) : null,
+                fullName: sql`excluded.full_name`,
+                nis: sql`excluded.nis`,
+                status: sql`excluded.status`,
+                currentClassId: sql`excluded.current_class_id`,
               },
             });
-          studentsRestored++;
         }
+        studentsRestored = stuVals.length;
       }
       if (Array.isArray(backup.teachers)) {
+        const teaMap = new Map<number, typeof teachers.$inferInsert>();
         for (const tea of backup.teachers as Array<Record<string, unknown>>) {
           if (!tea?.id || !tea?.fullName) continue;
+          teaMap.set(Number(tea.id), {
+            id: Number(tea.id),
+            profileId: null,
+            fullName: String(tea.fullName),
+            title: String(tea.title || ''),
+            teacherCode: tea.teacherCode ? String(tea.teacherCode) : null,
+            gender: tea.gender === 'P' ? 'P' : 'L',
+            phone: String(tea.phone || ''),
+            email: String(tea.email || ''),
+            isActive: tea.isActive !== false,
+            allowPinSetup: Boolean(tea.allowPinSetup),
+            isDemo: Boolean(tea.isDemo),
+          });
+        }
+        const teaVals = Array.from(teaMap.values());
+        for (let i = 0; i < teaVals.length; i += 100) {
           await tx
             .insert(teachers)
-            .values({
-              id: Number(tea.id),
-              profileId: null,
-              fullName: String(tea.fullName),
-              title: String(tea.title || ''),
-              teacherCode: tea.teacherCode ? String(tea.teacherCode) : null,
-              gender: tea.gender === 'P' ? 'P' : 'L',
-              phone: String(tea.phone || ''),
-              email: String(tea.email || ''),
-              isActive: tea.isActive !== false,
-              allowPinSetup: Boolean(tea.allowPinSetup),
-              isDemo: Boolean(tea.isDemo),
-            })
+            .values(teaVals.slice(i, i + 100))
             .onConflictDoUpdate({
               target: teachers.id,
               set: {
-                fullName: String(tea.fullName),
-                isActive: tea.isActive !== false,
+                fullName: sql`excluded.full_name`,
+                isActive: sql`excluded.is_active`,
               },
             });
-          teachersRestored++;
         }
+        teachersRestored = teaVals.length;
       }
       if (Array.isArray(backup.grades)) {
+        const now = new Date();
+        const gradeMap = new Map<string, typeof grades.$inferInsert>();
         for (const g of backup.grades as Array<Record<string, unknown>>) {
           if (!g?.studentId || !g?.subjectId || !g?.classId || !g?.semesterId) continue;
+          gradeMap.set(`${Number(g.studentId)}:${Number(g.subjectId)}:${Number(g.semesterId)}`, {
+            studentId: Number(g.studentId),
+            subjectId: Number(g.subjectId),
+            classId: Number(g.classId),
+            semesterId: Number(g.semesterId),
+            score: g.score === null || g.score === undefined ? null : Number(g.score),
+            isNotApplicable: Boolean(g.isNotApplicable),
+            predicate: String(g.predicate || ''),
+            competencyText: String(g.competencyText || ''),
+            competencyMethod:
+              g.competencyMethod === 'manual' || g.competencyMethod === 'auto_edited'
+                ? g.competencyMethod
+                : 'auto',
+            advice: String(g.advice || ''),
+            isLocked: Boolean(g.isLocked),
+            version: Number(g.version || 1),
+            isDemo: Boolean(g.isDemo),
+            updatedAt: now,
+          });
+        }
+        const gradeVals = Array.from(gradeMap.values());
+        for (let i = 0; i < gradeVals.length; i += 100) {
           await tx
             .insert(grades)
-            .values({
-              studentId: Number(g.studentId),
-              subjectId: Number(g.subjectId),
-              classId: Number(g.classId),
-              semesterId: Number(g.semesterId),
-              score: g.score === null || g.score === undefined ? null : Number(g.score),
-              isNotApplicable: Boolean(g.isNotApplicable),
-              predicate: String(g.predicate || ''),
-              competencyText: String(g.competencyText || ''),
-              competencyMethod:
-                g.competencyMethod === 'manual' || g.competencyMethod === 'auto_edited'
-                  ? g.competencyMethod
-                  : 'auto',
-              advice: String(g.advice || ''),
-              isLocked: Boolean(g.isLocked),
-              version: Number(g.version || 1),
-              isDemo: Boolean(g.isDemo),
-              updatedAt: new Date(),
-            })
+            .values(gradeVals.slice(i, i + 100))
             .onConflictDoUpdate({
               target: [grades.studentId, grades.subjectId, grades.semesterId],
               set: {
-                score: g.score === null || g.score === undefined ? null : Number(g.score),
-                isNotApplicable: Boolean(g.isNotApplicable),
-                competencyText: String(g.competencyText || ''),
-                updatedAt: new Date(),
+                score: sql`excluded.score`,
+                isNotApplicable: sql`excluded.is_not_applicable`,
+                competencyText: sql`excluded.competency_text`,
+                updatedAt: sql`excluded.updated_at`,
               },
             });
-          gradesRestored++;
         }
+        gradesRestored = gradeVals.length;
       }
     });
 

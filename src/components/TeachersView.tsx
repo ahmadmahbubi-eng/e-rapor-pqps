@@ -88,6 +88,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 }) => {
   const [teachers, setTeachers] = useState<TeacherDTO[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<
     'all' | 'aktif' | 'belum_membuat_pin' | 'dinonaktifkan'
@@ -169,6 +170,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
   const loadTeachers = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const [data, winRes] = await Promise.all([
         apiRequest<TeacherDTO[]>('/teachers'),
@@ -183,7 +185,9 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       setSelectedIds(new Set());
       setSelectAllFiltered(false);
     } catch (err) {
-      showToast('error', err instanceof ApiError ? err.message : 'Gagal memuat data guru.');
+      const msg = err instanceof ApiError ? err.message : 'Gagal memuat data guru dari server.';
+      setLoadError(msg);
+      showToast('error', msg);
     } finally {
       setLoading(false);
     }
@@ -1050,6 +1054,18 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       <div className="bg-white border border-[#E2E8E5] rounded-2xl overflow-hidden">
         {loading ? (
           <div className="p-8 text-center text-sm text-[#55665F]">Memuat data guru...</div>
+        ) : loadError ? (
+          <div className="p-10 text-center space-y-2.5">
+            <p className="text-sm font-bold text-red-700">Gagal memuat data guru</p>
+            <p className="text-xs text-red-600 max-w-md mx-auto">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => loadTeachers()}
+              className="h-9 px-4 rounded-xl bg-[#0B4F35] text-white text-xs font-semibold hover:bg-[#073825]"
+            >
+              Coba Muat Ulang
+            </button>
+          </div>
         ) : pageTeachers.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <p className="text-sm font-semibold text-[#111815]">

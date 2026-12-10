@@ -35,47 +35,38 @@ export function computeBackupChecksum(payload: Record<string, unknown>): string 
 }
 
 export async function buildFullBackupBundle() {
-  const [
-    appSettings,
-    yrRows,
-    semRows,
-    clsRows,
-    subjRows,
-    csRows,
-    catRows,
-    tplRows,
-    stuRows,
-    enrRows,
-    teaRows,
-    taRows,
-    hrRows,
-    grdRows,
-    rkRows,
-    ntRows,
-    prRows,
-    rcRows,
-    rvRows,
-    safeProfiles,
-    roleRows,
-  ] = await Promise.all([
+  // Fetch in small waves (max 3 concurrent queries) so Vercel Serverless / Neon pools never starve
+  const [appSettings, yrRows, semRows] = await Promise.all([
     getAppSettings(),
     db.select().from(academicYears),
     db.select().from(semesters),
+  ]);
+  const [clsRows, subjRows, csRows] = await Promise.all([
     db.select().from(classes),
     db.select().from(subjects),
     db.select().from(classSubjects),
+  ]);
+  const [catRows, tplRows, stuRows] = await Promise.all([
     db.select().from(gradeCategories),
     db.select().from(competencyTemplates),
     db.select().from(students),
+  ]);
+  const [enrRows, teaRows, taRows] = await Promise.all([
     db.select().from(studentEnrollments),
     db.select().from(teachers),
     db.select().from(teacherAssignments),
+  ]);
+  const [hrRows, grdRows, rkRows] = await Promise.all([
     db.select().from(homeroomAssignments),
     db.select().from(grades),
     db.select().from(rankings),
+  ]);
+  const [ntRows, prRows, rcRows] = await Promise.all([
     db.select().from(homeroomNotes),
     db.select().from(promotionDecisions),
     db.select().from(reportCards),
+  ]);
+  const [rvRows, safeProfiles, roleRows] = await Promise.all([
     db.select().from(reportVersions),
     db
       .select({

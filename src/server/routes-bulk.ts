@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { asc, eq, inArray } from 'drizzle-orm';
+import { asc, eq, inArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   academicYears,
@@ -23,7 +23,7 @@ import {
   type AuthRequest,
   requireAuth,
   requireRole,
-  revokeAllProfileSessions,
+  revokeAllProfileSessionsBulk,
   verifyPassword,
   writeAuditLog,
 } from './auth.ts';
@@ -31,6 +31,15 @@ import { createAndPersistBackupSnapshot } from './backupService.ts';
 import { broadcastEvent } from './realtime.ts';
 
 export const bulkRouter = Router();
+
+function chunkArray<T>(items: T[], size = 100): T[][] {
+  if (items.length <= size) return items.length > 0 ? [items] : [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
 
 function normalizeGender(val: unknown): 'L' | 'P' | null {
   const s = String(val ?? '').trim().toUpperCase();
@@ -391,36 +400,37 @@ bulkRouter.post('/students/bulk-delete', requireAuth, requireRole(['admin']), as
     let archivedProtectedCount = 0;
 
     await db.transaction(async (tx) => {
-      const [gradeRows, rcRows] = await Promise.all([
-        tx
+      // Strictly sequential queries on single transaction client (NEVER Promise.all on tx!)
+      const protectedSet = new Set<number>();
+      for (const idChunk of chunkArray(targetIds, 500)) {
+        const gradeRows = await tx
           .select({ studentId: grades.studentId })
           .from(grades)
-          .where(inArray(grades.studentId, targetIds)),
-        tx
+          .where(inArray(grades.studentId, idChunk));
+        for (const g of gradeRows) protectedSet.add(g.studentId);
+
+        const rcRows = await tx
           .select({ studentId: reportCards.studentId })
           .from(reportCards)
-          .where(inArray(reportCards.studentId, targetIds)),
-      ]);
-
-      const protectedSet = new Set<number>([
-        ...gradeRows.map((g) => g.studentId),
-        ...rcRows.map((r) => r.studentId),
-      ]);
+          .where(inArray(reportCards.studentId, idChunk));
+        for (const r of rcRows) protectedSet.add(r.studentId);
+      }
 
       const protectedIds = targetIds.filter((id) => protectedSet.has(id));
       const cleanDeleteIds = targetIds.filter((id) => !protectedSet.has(id));
+      const now = new Date();
 
-      if (protectedIds.length > 0) {
+      for (const idChunk of chunkArray(protectedIds, 500)) {
         await tx
           .update(students)
-          .set({ status: 'archived', updatedAt: new Date() })
-          .where(inArray(students.id, protectedIds));
-        archivedProtectedCount = protectedIds.length;
+          .set({ status: 'archived', updatedAt: now })
+          .where(inArray(students.id, idChunk));
+        archivedProtectedCount += idChunk.length;
       }
 
-      if (cleanDeleteIds.length > 0) {
-        await tx.delete(students).where(inArray(students.id, cleanDeleteIds));
-        deletedCount = cleanDeleteIds.length;
+      for (const idChunk of chunkArray(cleanDeleteIds, 500)) {
+        await tx.delete(students).where(inArray(students.id, idChunk));
+        deletedCount += idChunk.length;
       }
     });
 
@@ -556,9 +566,7 @@ bulkRouter.post('/teachers/bulk-archive', requireAuth, requireRole(['admin']), a
       }
     });
 
-    for (const pid of profileIds) {
-      await revokeAllProfileSessions(pid);
-    }
+    await revokeAllProfileSessionsBulk(profileIds);
 
     await writeAuditLog({
       session: req.session!,
@@ -619,25 +627,38 @@ bulkRouter.post('/teachers/bulk-delete', requireAuth, requireRole(['admin']), as
     let archivedProtectedCount = 0;
     const profilesToRevoke: number[] = [];
 
+    const targetProfileIds = targets
+      .map((t) => t.profileId)
+      .filter((id): id is number => id !== null && !adminProfileIds.has(id));
+
     await db.transaction(async (tx) => {
-      const [taRows, haRows, gradeRows] = await Promise.all([
-        tx
+      // Strictly sequential queries on single transaction client (NEVER Promise.all on tx!)
+      const taSet = new Set<number>();
+      const haSet = new Set<number>();
+      for (const idChunk of chunkArray(teacherIds, 500)) {
+        const taRows = await tx
           .select({ teacherId: teacherAssignments.teacherId })
           .from(teacherAssignments)
-          .where(inArray(teacherAssignments.teacherId, teacherIds)),
-        tx
+          .where(inArray(teacherAssignments.teacherId, idChunk));
+        for (const r of taRows) taSet.add(r.teacherId);
+
+        const haRows = await tx
           .select({ teacherId: homeroomAssignments.teacherId })
           .from(homeroomAssignments)
-          .where(inArray(homeroomAssignments.teacherId, teacherIds)),
-        tx.select({ enteredById: grades.enteredById, updatedById: grades.updatedById }).from(grades),
-      ]);
+          .where(inArray(homeroomAssignments.teacherId, idChunk));
+        for (const r of haRows) haSet.add(r.teacherId);
+      }
 
-      const taSet = new Set(taRows.map((r) => r.teacherId));
-      const haSet = new Set(haRows.map((r) => r.teacherId));
       const gradeProfSet = new Set<number>();
-      for (const g of gradeRows) {
-        if (g.enteredById) gradeProfSet.add(g.enteredById);
-        if (g.updatedById) gradeProfSet.add(g.updatedById);
+      for (const profChunk of chunkArray(targetProfileIds, 500)) {
+        const gradeRows = await tx
+          .select({ enteredById: grades.enteredById, updatedById: grades.updatedById })
+          .from(grades)
+          .where(or(inArray(grades.enteredById, profChunk), inArray(grades.updatedById, profChunk)));
+        for (const g of gradeRows) {
+          if (g.enteredById) gradeProfSet.add(g.enteredById);
+          if (g.updatedById) gradeProfSet.add(g.updatedById);
+        }
       }
 
       const protectedTeacherIds: number[] = [];
@@ -666,33 +687,31 @@ bulkRouter.post('/teachers/bulk-delete', requireAuth, requireRole(['admin']), as
       }
 
       const now = new Date();
-      if (protectedTeacherIds.length > 0) {
+      for (const idChunk of chunkArray(protectedTeacherIds, 500)) {
         await tx
           .update(teachers)
           .set({ isActive: false, allowPinSetup: false, updatedAt: now })
-          .where(inArray(teachers.id, protectedTeacherIds));
-        if (protectedProfileIds.length > 0) {
-          await tx
-            .update(profiles)
-            .set({ isActive: false, updatedAt: now })
-            .where(inArray(profiles.id, protectedProfileIds));
-        }
-        archivedProtectedCount = protectedTeacherIds.length;
+          .where(inArray(teachers.id, idChunk));
+        archivedProtectedCount += idChunk.length;
+      }
+      for (const profChunk of chunkArray(protectedProfileIds, 500)) {
+        await tx
+          .update(profiles)
+          .set({ isActive: false, updatedAt: now })
+          .where(inArray(profiles.id, profChunk));
       }
 
-      if (cleanTeacherIds.length > 0) {
-        await tx.delete(teachers).where(inArray(teachers.id, cleanTeacherIds));
-        if (cleanProfileIds.length > 0) {
-          await tx.delete(userRoles).where(inArray(userRoles.profileId, cleanProfileIds));
-          await tx.delete(profiles).where(inArray(profiles.id, cleanProfileIds));
-        }
-        deletedCount = cleanTeacherIds.length;
+      for (const idChunk of chunkArray(cleanTeacherIds, 500)) {
+        await tx.delete(teachers).where(inArray(teachers.id, idChunk));
+        deletedCount += idChunk.length;
+      }
+      for (const profChunk of chunkArray(cleanProfileIds, 500)) {
+        await tx.delete(userRoles).where(inArray(userRoles.profileId, profChunk));
+        await tx.delete(profiles).where(inArray(profiles.id, profChunk));
       }
     });
 
-    for (const pid of profilesToRevoke) {
-      await revokeAllProfileSessions(pid);
-    }
+    await revokeAllProfileSessionsBulk(profilesToRevoke);
 
     await writeAuditLog({
       session: req.session!,
@@ -900,11 +919,17 @@ bulkRouter.post('/students/import/execute', requireAuth, requireRole(['admin']),
     const errors: Array<{ row: number; message: string }> = [];
 
     await db.transaction(async (tx) => {
-      const [allClasses, allSubjs, existingAll] = await Promise.all([
-        tx.select().from(classes).where(eq(classes.academicYearId, targetYear!.id)),
-        tx.select().from(subjects).where(eq(subjects.isActive, true)).orderBy(asc(subjects.displayOrder)),
-        tx.select().from(students),
-      ]);
+      // Strictly sequential reads on the single transaction client (NEVER Promise.all on tx!)
+      const allClasses = await tx
+        .select()
+        .from(classes)
+        .where(eq(classes.academicYearId, targetYear!.id));
+      const allSubjs = await tx
+        .select()
+        .from(subjects)
+        .where(eq(subjects.isActive, true))
+        .orderBy(asc(subjects.displayOrder));
+      const existingAll = await tx.select().from(students);
 
       const classByKey = new Map<string, (typeof allClasses)[number]>();
       for (const c of allClasses) {
@@ -917,7 +942,28 @@ bulkRouter.post('/students/import/execute', requireAuth, requireRole(['admin']),
         if (k) byNis.set(k, st);
       }
 
-      const touchedIds = new Set<number>();
+      // Pass 1: Validate rows & discover all missing classes in memory
+      type ValidStudentRow = {
+        fullName: string;
+        nis: string | null;
+        gender: 'L' | 'P';
+        className: string;
+        clsKey: string;
+        birthPlace: string;
+        birthDate: string;
+        pesantrenClass: string;
+        parentName: string;
+        parentWhatsapp: string;
+        address: string;
+        entryYear: number;
+      };
+
+      const validRows: ValidStudentRow[] = [];
+      const missingClassesMap = new Map<
+        string,
+        { name: string; genderGroup: 'L' | 'P'; pesantrenLevel: string }
+      >();
+      const currentYear = new Date().getFullYear();
 
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i] || {};
@@ -940,153 +986,287 @@ bulkRouter.post('/students/import/execute', requireAuth, requireRole(['admin']),
           continue;
         }
 
-        let matchedClass: (typeof allClasses)[number] | null = null;
-        if (className) {
-          const clsKey = `${className.toLowerCase()}::${gender}`;
-          matchedClass = classByKey.get(clsKey) || null;
-          if (!matchedClass) {
-            const newCls = (
-              await tx
-                .insert(classes)
-                .values({
-                  name: className,
-                  genderGroup: gender,
-                  pesantrenLevel: String(r.pesantrenClass || className).trim(),
-                  levelOrder: classByKey.size + 1,
-                  academicYearId: targetYear!.id,
-                  isActive: true,
-                  isDemo: false,
-                })
-                .returning()
-            )[0];
-            for (const s of allSubjs) {
-              await tx
-                .insert(classSubjects)
-                .values({
-                  classId: newCls.id,
-                  subjectId: s.id,
-                  isRequired: true,
-                  displayOrder: s.displayOrder,
-                  isDemo: false,
-                })
-                .onConflictDoNothing();
-            }
-            classByKey.set(clsKey, newCls);
-            matchedClass = newCls;
-            createdClasses.push({ id: newCls.id, name: newCls.name, genderGroup: gender });
+        const clsKey = className ? `${className.toLowerCase()}::${gender}` : '';
+        if (clsKey && !classByKey.has(clsKey) && !missingClassesMap.has(clsKey)) {
+          missingClassesMap.set(clsKey, {
+            name: className,
+            genderGroup: gender,
+            pesantrenLevel: String(r.pesantrenClass || className).trim(),
+          });
+        }
+
+        const entryYearNum = Number(r.entryYear);
+        validRows.push({
+          fullName,
+          nis,
+          gender,
+          className,
+          clsKey,
+          birthPlace: String(r.birthPlace || '').trim(),
+          birthDate: String(r.birthDate || '').trim(),
+          pesantrenClass: String(r.pesantrenClass || '').trim(),
+          parentName: String(r.parentName || '').trim(),
+          parentWhatsapp: String(r.parentWhatsapp || '').trim(),
+          address: String(r.address || '').trim(),
+          entryYear: Number.isFinite(entryYearNum) && entryYearNum >= 2000 ? entryYearNum : currentYear,
+        });
+      }
+
+      // Batch create missing classes + map all active subjects in 2 queries total
+      if (missingClassesMap.size > 0) {
+        let nextOrder = classByKey.size + 1;
+        const classPayloads: Array<typeof classes.$inferInsert> = [];
+        for (const meta of missingClassesMap.values()) {
+          classPayloads.push({
+            name: meta.name,
+            genderGroup: meta.genderGroup,
+            pesantrenLevel: meta.pesantrenLevel,
+            levelOrder: nextOrder++,
+            academicYearId: targetYear!.id,
+            isActive: true,
+            isDemo: false,
+          });
+        }
+
+        const insertedClasses = await tx.insert(classes).values(classPayloads).returning();
+        const newClassSubjectRows: Array<typeof classSubjects.$inferInsert> = [];
+
+        for (const newCls of insertedClasses) {
+          const g: 'L' | 'P' = newCls.genderGroup === 'P' ? 'P' : 'L';
+          classByKey.set(`${newCls.name.trim().toLowerCase()}::${g}`, newCls);
+          createdClasses.push({ id: newCls.id, name: newCls.name, genderGroup: g });
+          for (const s of allSubjs) {
+            newClassSubjectRows.push({
+              classId: newCls.id,
+              subjectId: s.id,
+              isRequired: true,
+              displayOrder: s.displayOrder,
+              isDemo: false,
+            });
           }
         }
 
-        const existing = nis ? byNis.get(nis.toLowerCase()) || null : null;
+        for (const csChunk of chunkArray(newClassSubjectRows, 250)) {
+          await tx.insert(classSubjects).values(csChunk).onConflictDoNothing();
+        }
+      }
+
+      // Pass 2: Partition into batch inserts and batch updates (handling duplicate NIS within the same file)
+      type PendingStudentInsert = {
+        values: typeof students.$inferInsert;
+        matchedClassId: number | null;
+        matchedPesantrenClass: string;
+      };
+      type PendingStudentUpdate = {
+        id: number;
+        fullName: string;
+        nis: string | null;
+        gender: 'L' | 'P';
+        birthPlace: string;
+        birthDate: string;
+        currentClassId: number | null;
+        pesantrenClass: string;
+        parentName: string;
+        parentWhatsapp: string;
+        address: string;
+        matchedClassId: number | null;
+      };
+
+      const toInsert: PendingStudentInsert[] = [];
+      const pendingInsertByNis = new Map<string, PendingStudentInsert>();
+      const pendingUpdateById = new Map<number, PendingStudentUpdate>();
+      const touchedIds = new Set<number>();
+
+      for (const row of validRows) {
+        const matchedClass = row.clsKey ? classByKey.get(row.clsKey) || null : null;
+        const nisKey = row.nis ? row.nis.toLowerCase() : '';
+        const existing = nisKey ? byNis.get(nisKey) || null : null;
+
         if (existing) {
           touchedIds.add(existing.id);
           if (mode === 'add') {
             skipped++;
             continue;
           }
-          const nextClassId = matchedClass?.id ?? existing.currentClassId;
+          const prevPending = pendingUpdateById.get(existing.id);
+          const nextClassId = matchedClass?.id ?? prevPending?.currentClassId ?? existing.currentClassId;
           const nextPesantrenClass = String(
-            r.pesantrenClass || matchedClass?.pesantrenLevel || existing.pesantrenClass || 'IV (Empat)'
+            row.pesantrenClass ||
+              matchedClass?.pesantrenLevel ||
+              prevPending?.pesantrenClass ||
+              existing.pesantrenClass ||
+              'IV (Empat)'
           ).trim();
-          const updatedRow = (
-            await tx
-              .update(students)
-              .set({
-                fullName,
-                nis: nis ?? existing.nis,
-                gender,
-                birthPlace: String(r.birthPlace || existing.birthPlace || '').trim(),
-                birthDate: String(r.birthDate || existing.birthDate || '').trim(),
-                currentClassId: nextClassId,
-                pesantrenClass: nextPesantrenClass,
-                parentName: String(r.parentName || existing.parentName || '').trim(),
-                parentWhatsapp: String(r.parentWhatsapp || existing.parentWhatsapp || '').trim(),
-                address: String(r.address || existing.address || '').trim(),
-                status: 'active',
-                updatedAt: new Date(),
-              })
-              .where(eq(students.id, existing.id))
-              .returning()
-          )[0];
 
-          if (updatedRow && nis) byNis.set(nis.toLowerCase(), updatedRow);
-
-          if (matchedClass) {
-            await tx
-              .insert(studentEnrollments)
-              .values({
-                studentId: existing.id,
-                classId: matchedClass.id,
-                academicYearId: targetYear!.id,
-                pesantrenClass: nextPesantrenClass,
-                status: 'active',
-                isDemo: false,
-              })
-              .onConflictDoUpdate({
-                target: [studentEnrollments.studentId, studentEnrollments.academicYearId],
-                set: {
-                  classId: matchedClass.id,
-                  pesantrenClass: nextPesantrenClass,
-                },
-              });
+          pendingUpdateById.set(existing.id, {
+            id: existing.id,
+            fullName: row.fullName,
+            nis: row.nis ?? prevPending?.nis ?? existing.nis,
+            gender: row.gender,
+            birthPlace: row.birthPlace || prevPending?.birthPlace || existing.birthPlace || '',
+            birthDate: row.birthDate || prevPending?.birthDate || existing.birthDate || '',
+            currentClassId: nextClassId,
+            pesantrenClass: nextPesantrenClass,
+            parentName: row.parentName || prevPending?.parentName || existing.parentName || '',
+            parentWhatsapp:
+              row.parentWhatsapp || prevPending?.parentWhatsapp || existing.parentWhatsapp || '',
+            address: row.address || prevPending?.address || existing.address || '',
+            matchedClassId: matchedClass?.id ?? prevPending?.matchedClassId ?? null,
+          });
+          updated++;
+        } else if (nisKey && pendingInsertByNis.has(nisKey)) {
+          // Same new NIS appeared twice inside the same Excel file
+          if (mode === 'add') {
+            skipped++;
+            continue;
           }
+          const prevIns = pendingInsertByNis.get(nisKey)!;
+          const nextPesantren =
+            row.pesantrenClass || matchedClass?.pesantrenLevel || prevIns.matchedPesantrenClass;
+          prevIns.values = {
+            ...prevIns.values,
+            fullName: row.fullName,
+            gender: row.gender,
+            birthPlace: row.birthPlace || String(prevIns.values.birthPlace || ''),
+            birthDate: row.birthDate || String(prevIns.values.birthDate || ''),
+            currentClassId: matchedClass?.id ?? prevIns.values.currentClassId ?? null,
+            pesantrenClass: nextPesantren,
+            parentName: row.parentName || String(prevIns.values.parentName || ''),
+            parentWhatsapp: row.parentWhatsapp || String(prevIns.values.parentWhatsapp || ''),
+            address: row.address || String(prevIns.values.address || ''),
+          };
+          if (matchedClass) prevIns.matchedClassId = matchedClass.id;
+          prevIns.matchedPesantrenClass = nextPesantren;
           updated++;
         } else {
-          const entryYearNum = Number(r.entryYear);
-          const created = (
-            await tx
-              .insert(students)
-              .values({
-                fullName,
-                nis,
-                nism: null,
-                nisn: null,
-                gender,
-                birthPlace: String(r.birthPlace || '').trim(),
-                birthDate: String(r.birthDate || '').trim(),
-                currentClassId: matchedClass?.id ?? null,
-                pesantrenClass: String(r.pesantrenClass || matchedClass?.pesantrenLevel || 'IV (Empat)').trim(),
-                parentName: String(r.parentName || '').trim(),
-                parentWhatsapp: String(r.parentWhatsapp || '').trim(),
-                address: String(r.address || '').trim(),
-                status: 'active',
-                entryYear:
-                  Number.isFinite(entryYearNum) && entryYearNum >= 2000
-                    ? entryYearNum
-                    : new Date().getFullYear(),
-                isDemo: false,
-              })
-              .returning()
-          )[0];
-          touchedIds.add(created.id);
-          if (nis) byNis.set(nis.toLowerCase(), created);
-          if (matchedClass) {
-            await tx
-              .insert(studentEnrollments)
-              .values({
-                studentId: created.id,
-                classId: matchedClass.id,
-                academicYearId: targetYear!.id,
-                pesantrenClass: created.pesantrenClass || matchedClass.pesantrenLevel || 'IV (Empat)',
-                status: 'active',
-                isDemo: false,
-              })
-              .onConflictDoNothing();
-          }
+          const pesantrenClass =
+            row.pesantrenClass || matchedClass?.pesantrenLevel || 'IV (Empat)';
+          const entry: PendingStudentInsert = {
+            values: {
+              fullName: row.fullName,
+              nis: row.nis,
+              nism: null,
+              nisn: null,
+              gender: row.gender,
+              birthPlace: row.birthPlace,
+              birthDate: row.birthDate,
+              currentClassId: matchedClass?.id ?? null,
+              pesantrenClass,
+              parentName: row.parentName,
+              parentWhatsapp: row.parentWhatsapp,
+              address: row.address,
+              status: 'active',
+              entryYear: row.entryYear,
+              isDemo: false,
+            },
+            matchedClassId: matchedClass?.id ?? null,
+            matchedPesantrenClass: pesantrenClass,
+          };
+          toInsert.push(entry);
+          if (nisKey) pendingInsertByNis.set(nisKey, entry);
           imported++;
         }
+      }
+
+      const enrollmentByStudent = new Map<number, typeof studentEnrollments.$inferInsert>();
+      const now = new Date();
+
+      // Batch INSERT new students (chunks of 100)
+      for (const batch of chunkArray(toInsert, 100)) {
+        const createdRows = await tx
+          .insert(students)
+          .values(batch.map((item) => item.values))
+          .returning({
+            id: students.id,
+            currentClassId: students.currentClassId,
+            pesantrenClass: students.pesantrenClass,
+          });
+        for (let idx = 0; idx < createdRows.length; idx++) {
+          const created = createdRows[idx];
+          const meta = batch[idx];
+          touchedIds.add(created.id);
+          const classId = meta?.matchedClassId ?? created.currentClassId;
+          if (classId) {
+            enrollmentByStudent.set(created.id, {
+              studentId: created.id,
+              classId,
+              academicYearId: targetYear!.id,
+              pesantrenClass: created.pesantrenClass || meta?.matchedPesantrenClass || 'IV (Empat)',
+              status: 'active',
+              isDemo: false,
+            });
+          }
+        }
+      }
+
+      // Batch UPDATE existing students via parameterized VALUES join (chunks of 100)
+      const updatesList = Array.from(pendingUpdateById.values());
+      for (const batch of chunkArray(updatesList, 100)) {
+        const tuples = batch.map(
+          (u) =>
+            sql`(${u.id}::int, ${u.fullName}::text, ${u.nis}::text, ${u.gender}::text, ${u.birthPlace}::text, ${u.birthDate}::text, ${u.currentClassId}::int, ${u.pesantrenClass}::text, ${u.parentName}::text, ${u.parentWhatsapp}::text, ${u.address}::text, ${now}::timestamp)`
+        );
+        await tx.execute(sql`
+          UPDATE students AS s
+          SET
+            full_name = v.full_name,
+            nis = v.nis,
+            gender = v.gender,
+            birth_place = v.birth_place,
+            birth_date = v.birth_date,
+            current_class_id = v.current_class_id,
+            pesantren_class = v.pesantren_class,
+            parent_name = v.parent_name,
+            parent_whatsapp = v.parent_whatsapp,
+            address = v.address,
+            status = 'active',
+            updated_at = v.updated_at
+          FROM (VALUES ${sql.join(tuples, sql`, `)}) AS v(
+            id, full_name, nis, gender, birth_place, birth_date,
+            current_class_id, pesantren_class, parent_name, parent_whatsapp, address, updated_at
+          )
+          WHERE s.id = v.id
+        `);
+        for (const u of batch) {
+          if (u.matchedClassId) {
+            enrollmentByStudent.set(u.id, {
+              studentId: u.id,
+              classId: u.matchedClassId,
+              academicYearId: targetYear!.id,
+              pesantrenClass: u.pesantrenClass,
+              status: 'active',
+              isDemo: false,
+            });
+          }
+        }
+      }
+
+      // Batch UPSERT student_enrollments (chunks of 100)
+      const enrollmentRows = Array.from(enrollmentByStudent.values());
+      for (const batch of chunkArray(enrollmentRows, 100)) {
+        await tx
+          .insert(studentEnrollments)
+          .values(batch)
+          .onConflictDoUpdate({
+            target: [studentEnrollments.studentId, studentEnrollments.academicYearId],
+            set: {
+              classId: sql`excluded.class_id`,
+              pesantrenClass: sql`excluded.pesantren_class`,
+              status: sql`excluded.status`,
+            },
+          });
       }
 
       if (mode === 'replace_active') {
         const toArchiveIds = existingAll
           .filter((st) => st.status === 'active' && !touchedIds.has(st.id))
           .map((st) => st.id);
-        if (toArchiveIds.length > 0) {
+        for (const idChunk of chunkArray(toArchiveIds, 500)) {
           await tx
             .update(students)
-            .set({ status: 'archived', updatedAt: new Date() })
-            .where(inArray(students.id, toArchiveIds));
-          archived = toArchiveIds.length;
+            .set({ status: 'archived', updatedAt: now })
+            .where(inArray(students.id, idChunk));
+          archived += idChunk.length;
         }
       }
     });
@@ -1278,15 +1458,44 @@ bulkRouter.post('/teachers/import/execute', requireAuth, requireRole(['admin']),
       const existingTeachers = await tx.select().from(teachers);
       const byCode = new Map<string, (typeof existingTeachers)[number]>();
       const byName = new Map<string, Array<(typeof existingTeachers)[number]>>();
+      const usedCodes = new Set<string>();
       for (const t of existingTeachers) {
-        if (t.teacherCode) byCode.set(t.teacherCode.trim().toLowerCase(), t);
+        if (t.teacherCode) {
+          const ck = t.teacherCode.trim().toLowerCase();
+          byCode.set(ck, t);
+          usedCodes.add(ck);
+        }
         const nk = t.fullName.trim().toLowerCase();
         const list = byName.get(nk) || [];
         list.push(t);
         byName.set(nk, list);
       }
 
+      type PendingTeacherInsert = {
+        fullName: string;
+        title: string;
+        teacherCode: string;
+        username: string;
+        gender: 'L' | 'P';
+        phone: string;
+        isActive: boolean;
+      };
+      type PendingTeacherUpdate = {
+        id: number;
+        profileId: number | null;
+        fullName: string;
+        title: string;
+        gender: 'L' | 'P';
+        phone: string;
+        isActive: boolean;
+      };
+
+      const toInsert: PendingTeacherInsert[] = [];
+      const pendingInsertByCode = new Map<string, PendingTeacherInsert>();
+      const pendingUpdateById = new Map<number, PendingTeacherUpdate>();
       const touchedIds = new Set<number>();
+      let autoSeq = usedCodes.size + 1;
+      const tsSuffix = Date.now().toString(36).slice(-5);
 
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i] || {};
@@ -1320,89 +1529,160 @@ bulkRouter.post('/teachers/import/execute', requireAuth, requireRole(['admin']),
             skipped++;
             continue;
           }
-          // NEVER overwrite passwordHash, pinSetAt, activatedAt, or active sessions!
-          const updatedRow = (
-            await tx
-              .update(teachers)
-              .set({
-                fullName,
-                title: r.title !== undefined ? String(r.title).trim() : existing.title,
-                gender,
-                phone: phone || existing.phone || '',
-                isActive,
-                updatedAt: new Date(),
-              })
-              .where(eq(teachers.id, existing.id))
-              .returning()
-          )[0];
-
-          if (existing.profileId && !adminProfileIds.has(existing.profileId)) {
-            await tx
-              .update(profiles)
-              .set({
-                fullName: `${fullName}${updatedRow.title ? ', ' + updatedRow.title : ''}`,
-                phone: updatedRow.phone || '',
-                isActive,
-                updatedAt: new Date(),
-              })
-              .where(eq(profiles.id, existing.profileId));
-            if (!isActive) profilesToRevoke.push(existing.profileId);
-          }
-          if (updatedRow.teacherCode) {
-            byCode.set(updatedRow.teacherCode.toLowerCase(), updatedRow);
-          }
+          const prev = pendingUpdateById.get(existing.id);
+          const nextTitle =
+            r.title !== undefined
+              ? String(r.title).trim()
+              : prev?.title ?? existing.title ?? '';
+          const nextPhone = phone || prev?.phone || existing.phone || '';
+          pendingUpdateById.set(existing.id, {
+            id: existing.id,
+            profileId: existing.profileId,
+            fullName,
+            title: nextTitle,
+            gender,
+            phone: nextPhone,
+            isActive,
+          });
           updated++;
         } else {
+          const codeKey = teacherCode.toLowerCase();
+          if (codeKey && pendingInsertByCode.has(codeKey)) {
+            if (mode === 'add') {
+              skipped++;
+              continue;
+            }
+            const prevIns = pendingInsertByCode.get(codeKey)!;
+            prevIns.fullName = fullName;
+            if (r.title !== undefined) prevIns.title = String(r.title).trim();
+            prevIns.gender = gender;
+            if (phone) prevIns.phone = phone;
+            prevIns.isActive = isActive;
+            updated++;
+            continue;
+          }
+
           let finalCode = teacherCode;
           if (!finalCode) {
-            let seq = byCode.size + 1;
-            while (byCode.has(`gr-${String(seq).padStart(3, '0')}`)) seq++;
-            finalCode = `GR-${String(seq).padStart(3, '0')}`;
+            while (usedCodes.has(`gr-${String(autoSeq).padStart(3, '0')}`)) autoSeq++;
+            finalCode = `GR-${String(autoSeq).padStart(3, '0')}`;
+            autoSeq++;
           }
-          const finalUser = `guru_${finalCode.toLowerCase().replace(/[^a-z0-9]/g, '')}_${Date.now().toString(36).slice(-4)}_${i}`;
-          const prof = (
-            await tx
-              .insert(profiles)
-              .values({
-                username: finalUser,
-                email: null,
-                passwordHash: null,
-                mustChangePin: false,
-                fullName: `${fullName}${r.title ? ', ' + String(r.title).trim() : ''}`,
-                phone,
-                isActive,
-                isDemo: false,
-              })
-              .returning()
-          )[0];
-
-          await tx
-            .insert(userRoles)
-            .values({ profileId: prof.id, role: 'teacher' })
-            .onConflictDoNothing();
-
-          const createdTeacher = (
-            await tx
-              .insert(teachers)
-              .values({
-                profileId: prof.id,
-                fullName,
-                title: String(r.title || '').trim(),
-                teacherCode: finalCode,
-                gender,
-                phone,
-                email: '',
-                username: finalUser,
-                isActive,
-                allowPinSetup: true,
-                isDemo: false,
-              })
-              .returning()
-          )[0];
-
-          touchedIds.add(createdTeacher.id);
-          byCode.set(finalCode.toLowerCase(), createdTeacher);
+          usedCodes.add(finalCode.toLowerCase());
+          const finalUser = `guru_${finalCode.toLowerCase().replace(/[^a-z0-9]/g, '')}_${tsSuffix}_${i}`;
+          const entry: PendingTeacherInsert = {
+            fullName,
+            title: String(r.title || '').trim(),
+            teacherCode: finalCode,
+            username: finalUser,
+            gender,
+            phone,
+            isActive,
+          };
+          toInsert.push(entry);
+          pendingInsertByCode.set(finalCode.toLowerCase(), entry);
           imported++;
+        }
+      }
+
+      const now = new Date();
+
+      // Batch INSERT new teachers (profiles -> user_roles -> teachers in chunks of 100)
+      for (const batch of chunkArray(toInsert, 100)) {
+        const createdProfiles = await tx
+          .insert(profiles)
+          .values(
+            batch.map((item) => ({
+              username: item.username,
+              email: null,
+              passwordHash: null, // Guru creates their own PIN cleanly
+              mustChangePin: false,
+              fullName: `${item.fullName}${item.title ? ', ' + item.title : ''}`,
+              phone: item.phone,
+              isActive: item.isActive,
+              isDemo: false,
+            }))
+          )
+          .returning({ id: profiles.id, username: profiles.username });
+
+        const profileIdByUser = new Map<string, number>();
+        for (const p of createdProfiles) {
+          if (p.username) profileIdByUser.set(p.username, p.id);
+        }
+
+        const rolePayloads = createdProfiles.map((p) => ({
+          profileId: p.id,
+          role: 'teacher' as const,
+        }));
+        if (rolePayloads.length > 0) {
+          await tx.insert(userRoles).values(rolePayloads).onConflictDoNothing();
+        }
+
+        const createdTeachers = await tx
+          .insert(teachers)
+          .values(
+            batch.map((item) => ({
+              profileId: profileIdByUser.get(item.username) ?? null,
+              fullName: item.fullName,
+              title: item.title,
+              teacherCode: item.teacherCode,
+              gender: item.gender,
+              phone: item.phone,
+              email: '',
+              username: item.username,
+              isActive: item.isActive,
+              allowPinSetup: true,
+              isDemo: false,
+            }))
+          )
+          .returning({ id: teachers.id });
+
+        for (const ct of createdTeachers) touchedIds.add(ct.id);
+      }
+
+      // Batch UPDATE existing teachers (NEVER overwrite passwordHash, pinSetAt, activatedAt, or Admin accounts!)
+      const updatesList = Array.from(pendingUpdateById.values());
+      for (const batch of chunkArray(updatesList, 100)) {
+        const tTuples = batch.map(
+          (u) =>
+            sql`(${u.id}::int, ${u.fullName}::text, ${u.title}::text, ${u.gender}::text, ${u.phone}::text, ${u.isActive}::boolean, ${now}::timestamp)`
+        );
+        await tx.execute(sql`
+          UPDATE teachers AS t
+          SET
+            full_name = v.full_name,
+            title = v.title,
+            gender = v.gender,
+            phone = v.phone,
+            is_active = v.is_active,
+            updated_at = v.updated_at
+          FROM (VALUES ${sql.join(tTuples, sql`, `)}) AS v(
+            id, full_name, title, gender, phone, is_active, updated_at
+          )
+          WHERE t.id = v.id
+        `);
+
+        const nonAdminProfileUpdates = batch.filter(
+          (u) => u.profileId && !adminProfileIds.has(u.profileId)
+        );
+        if (nonAdminProfileUpdates.length > 0) {
+          const pTuples = nonAdminProfileUpdates.map((u) => {
+            if (!u.isActive && u.profileId) profilesToRevoke.push(u.profileId);
+            const display = `${u.fullName}${u.title ? ', ' + u.title : ''}`;
+            return sql`(${u.profileId}::int, ${display}::text, ${u.phone}::text, ${u.isActive}::boolean, ${now}::timestamp)`;
+          });
+          await tx.execute(sql`
+            UPDATE profiles AS p
+            SET
+              full_name = v.full_name,
+              phone = v.phone,
+              is_active = v.is_active,
+              updated_at = v.updated_at
+            FROM (VALUES ${sql.join(pTuples, sql`, `)}) AS v(
+              id, full_name, phone, is_active, updated_at
+            )
+            WHERE p.id = v.id
+          `);
         }
       }
 
@@ -1416,26 +1696,25 @@ bulkRouter.post('/teachers/import/execute', requireAuth, requireRole(['admin']),
         if (toArchive.length > 0) {
           const tIds = toArchive.map((t) => t.id);
           const pIds = toArchive.map((t) => t.profileId).filter((id): id is number => id !== null);
-          const now = new Date();
-          await tx
-            .update(teachers)
-            .set({ isActive: false, allowPinSetup: false, updatedAt: now })
-            .where(inArray(teachers.id, tIds));
-          if (pIds.length > 0) {
+          for (const idChunk of chunkArray(tIds, 500)) {
+            await tx
+              .update(teachers)
+              .set({ isActive: false, allowPinSetup: false, updatedAt: now })
+              .where(inArray(teachers.id, idChunk));
+          }
+          for (const profChunk of chunkArray(pIds, 500)) {
             await tx
               .update(profiles)
               .set({ isActive: false, updatedAt: now })
-              .where(inArray(profiles.id, pIds));
-            profilesToRevoke.push(...pIds);
+              .where(inArray(profiles.id, profChunk));
           }
+          profilesToRevoke.push(...pIds);
           archived = toArchive.length;
         }
       }
     });
 
-    for (const pid of profilesToRevoke) {
-      await revokeAllProfileSessions(pid);
-    }
+    await revokeAllProfileSessionsBulk(profilesToRevoke);
 
     await writeAuditLog({
       session: req.session!,

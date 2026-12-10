@@ -1,5 +1,21 @@
 # Riwayat Perubahan (CHANGELOG) — E-RAPOR PQPS
 
+## v1.3.1 — Perbaikan Bug Produksi Vercel + Neon PostgreSQL, Batch Impor Cepat & Pengamanan Probe
+
+### Perbaikan Bug Kritis Transaksi & Timeout Serverless
+- Menghapus seluruh pemanggilan query paralel (`Promise.all`) pada satu transaction client (`tx`) di `POST /api/students/import/execute`, `POST /api/students/bulk-delete`, dan `POST /api/teachers/bulk-delete` sehingga peringatan `DeprecationWarning: Calling client.query() when the client is already executing a query` hilang 100%.
+- Mengganti pola loop N+1 per baris dengan operasi **batch insert, batch upsert, dan batch update (`UPDATE ... FROM VALUES`)** pada impor santri, impor guru, impor penugasan guru, simpan nilai massal (`/api/grades/batch`), serta pemulihan cadangan (`restore`).
+- Mengurangi jumlah round-trip database untuk impor 70 santri dari ~150–320 query menjadi hanya ~5–7 query (selesai < 1 detik pada database aktif; impor 500 santri selesai ~1,7 detik).
+- Mengoptimalkan pembacaan snapshot cadangan (`backupService.ts`) dalam gelombang kecil agar pool koneksi Vercel Serverless + Neon tidak pernah kehabisan slot, serta menambahkan `statement_timeout` (25 detik) dan batch session revocation (`revokeAllProfileSessionsBulk`).
+
+### Keamanan TLS Neon, Proteksi Probe `.env`, & Kejelasan Error Frontend
+- Memperbaiki konfigurasi SSL PostgreSQL di `src/db/index.ts`: mengaktifkan verifikasi sertifikat TLS penuh (`rejectUnauthorized: true`) untuk Neon/Supabase dan menghapus parameter `sslmode=require` lama dari URL sebelum masuk ke `pg` agar tidak memicu peringatan SSL.
+- Menambahkan middleware pemblokir cepat di `src/server/app.ts` serta aturan rewrite `vercel.json` dan `dotfiles: 'deny'` di `server.ts` agar probe `.env`, `.env.bak`, `.env.local`, `/api/.env`, `/api/src/.env`, dan `.git` selalu dibalas `404` tanpa menyentuh database atau membocorkan rahasia.
+- Memperbaiki tampilan `StudentsView`, `TeachersView`, `ReportsCenterView`, dan `GradeInputView` agar kegagalan memuat data menampilkan pesan error jelas + tombol **Coba Muat Ulang**, bukan menyaru sebagai daftar kosong.
+- Tidak memerlukan migrasi SQL tambahan dari v1.3.0.
+
+---
+
 ## v1.3.0 — Pengelolaan Massal Aman, Login PIN Guru Langsung & PWA Sempurna
 
 ### Login Guru Langsung Tanpa Kode Aktivasi

@@ -1963,200 +1963,295 @@ coreRouter.post('/students/import', requireAuth, requireRole(['admin']), async (
       targetYear = await ensureActiveAcademicYearForImport(req.body?.academicYearName);
     }
 
-    const [allClasses, allSubjs, existingAll] = await Promise.all([
-      db.select().from(classes).where(eq(classes.academicYearId, targetYear.id)),
-      db.select().from(subjects).where(eq(subjects.isActive, true)).orderBy(asc(subjects.displayOrder)),
-      db.select().from(students),
-    ]);
-
-    const classByKey = new Map<string, (typeof allClasses)[number]>();
-    for (const c of allClasses) {
-      classByKey.set(`${c.name.trim().toLowerCase()}::${(c.genderGroup || 'L').toUpperCase()}`, c);
-    }
-
-    const byNis = new Map<string, (typeof existingAll)[number]>();
-    for (const st of existingAll) {
-      const k = getStudentNis(st).toLowerCase();
-      if (k) byNis.set(k, st);
-    }
-
     let imported = 0;
     let updated = 0;
     let skipped = 0;
     const createdClasses: Array<{ id: number; name: string; genderGroup: 'L' | 'P' }> = [];
     const errors: Array<{ row: number; message: string }> = [];
+    const chunkList = <T,>(arr: T[], size = 100): T[][] => {
+      const out: T[][] = [];
+      for (let k = 0; k < arr.length; k += size) out.push(arr.slice(k, k + size));
+      return out;
+    };
 
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i] || {};
-      const rowNum = Number(r.rowNumber || i + 2);
-      const fullName = String(r.fullName || '').trim();
-      const nisRaw = String(r.nis ?? r.nism ?? r.nisn ?? '').trim();
-      const nis = nisRaw || null;
-      const gender = normalizeGender(r.gender);
-      const className = String(r.className || '').trim();
+    await db.transaction(async (tx) => {
+      const allClasses = await tx
+        .select()
+        .from(classes)
+        .where(eq(classes.academicYearId, targetYear!.id));
+      const allSubjs = await tx
+        .select()
+        .from(subjects)
+        .where(eq(subjects.isActive, true))
+        .orderBy(asc(subjects.displayOrder));
+      const existingAll = await tx.select().from(students);
 
-      if (!fullName) {
-        errors.push({ row: rowNum, message: 'Nama santri kosong.' });
-        continue;
+      const classByKey = new Map<string, (typeof allClasses)[number]>();
+      for (const c of allClasses) {
+        classByKey.set(`${c.name.trim().toLowerCase()}::${(c.genderGroup || 'L').toUpperCase()}`, c);
       }
-      if (!gender) {
-        errors.push({
-          row: rowNum,
-          message: `Jenis kelamin untuk "${fullName}" belum jelas (isi Laki-laki/Perempuan atau L/P).`,
+      const byNis = new Map<string, (typeof existingAll)[number]>();
+      for (const st of existingAll) {
+        const k = getStudentNis(st).toLowerCase();
+        if (k) byNis.set(k, st);
+      }
+
+      const missingClasses = new Map<string, { name: string; genderGroup: 'L' | 'P'; pesantrenLevel: string }>();
+      const validRows: Array<{
+        fullName: string;
+        nis: string | null;
+        gender: 'L' | 'P';
+        clsKey: string;
+        birthPlace: string;
+        birthDate: string;
+        pesantrenClass: string;
+        parentName: string;
+        parentWhatsapp: string;
+        address: string;
+        entryYear: number;
+      }> = [];
+      const currentYear = new Date().getFullYear();
+
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i] || {};
+        const rowNum = Number(r.rowNumber || i + 2);
+        const fullName = String(r.fullName || '').trim();
+        const nisRaw = String(r.nis ?? r.nism ?? r.nisn ?? '').trim();
+        const nis = nisRaw || null;
+        const gender = normalizeGender(r.gender);
+        const className = String(r.className || '').trim();
+        if (!fullName) {
+          errors.push({ row: rowNum, message: 'Nama santri kosong.' });
+          continue;
+        }
+        if (!gender) {
+          errors.push({
+            row: rowNum,
+            message: `Jenis kelamin untuk "${fullName}" belum jelas (isi Laki-laki/Perempuan atau L/P).`,
+          });
+          continue;
+        }
+        const clsKey = className ? `${className.toLowerCase()}::${gender}` : '';
+        if (clsKey && !classByKey.has(clsKey) && !missingClasses.has(clsKey)) {
+          missingClasses.set(clsKey, {
+            name: className,
+            genderGroup: gender,
+            pesantrenLevel: String(r.pesantrenClass || className).trim(),
+          });
+        }
+        const entryYearNum = Number(r.entryYear);
+        validRows.push({
+          fullName,
+          nis,
+          gender,
+          clsKey,
+          birthPlace: String(r.birthPlace || '').trim(),
+          birthDate: String(r.birthDate || '').trim(),
+          pesantrenClass: String(r.pesantrenClass || '').trim(),
+          parentName: String(r.parentName || '').trim(),
+          parentWhatsapp: String(r.parentWhatsapp || '').trim(),
+          address: String(r.address || '').trim(),
+          entryYear: Number.isFinite(entryYearNum) && entryYearNum >= 2000 ? entryYearNum : currentYear,
         });
-        continue;
       }
 
-      // Resolve or auto-create class per (className, gender, academicYearId)
-      let matchedClass: (typeof allClasses)[number] | null = null;
-      if (className) {
-        const clsKey = `${className.toLowerCase()}::${gender}`;
-        matchedClass = classByKey.get(clsKey) || null;
-        if (!matchedClass) {
-          const newCls = (
-            await db
-              .insert(classes)
-              .values({
-                name: className,
-                genderGroup: gender,
-                pesantrenLevel: String(r.pesantrenClass || className).trim(),
-                levelOrder: classByKey.size + 1,
-                academicYearId: targetYear.id,
-                isActive: true,
-                isDemo: false,
-              })
-              .returning()
-          )[0];
-          // Map all active subjects to newly created class automatically
+      if (missingClasses.size > 0) {
+        let nextOrder = classByKey.size + 1;
+        const payloads = Array.from(missingClasses.values()).map((m) => ({
+          name: m.name,
+          genderGroup: m.genderGroup,
+          pesantrenLevel: m.pesantrenLevel,
+          levelOrder: nextOrder++,
+          academicYearId: targetYear!.id,
+          isActive: true,
+          isDemo: false,
+        }));
+        const insertedCls = await tx.insert(classes).values(payloads).returning();
+        const csPayloads: Array<typeof classSubjects.$inferInsert> = [];
+        for (const nc of insertedCls) {
+          const g: 'L' | 'P' = nc.genderGroup === 'P' ? 'P' : 'L';
+          classByKey.set(`${nc.name.trim().toLowerCase()}::${g}`, nc);
+          createdClasses.push({ id: nc.id, name: nc.name, genderGroup: g });
           for (const s of allSubjs) {
-            await db
-              .insert(classSubjects)
-              .values({
-                classId: newCls.id,
-                subjectId: s.id,
-                isRequired: true,
-                displayOrder: s.displayOrder,
-                isDemo: false,
-              })
-              .onConflictDoNothing();
+            csPayloads.push({
+              classId: nc.id,
+              subjectId: s.id,
+              isRequired: true,
+              displayOrder: s.displayOrder,
+              isDemo: false,
+            });
           }
-          classByKey.set(clsKey, newCls);
-          matchedClass = newCls;
-          createdClasses.push({ id: newCls.id, name: newCls.name, genderGroup: gender });
+        }
+        for (const chunk of chunkList(csPayloads, 250)) {
+          await tx.insert(classSubjects).values(chunk).onConflictDoNothing();
         }
       }
 
-      const existing = nis ? byNis.get(nis.toLowerCase()) || null : null;
+      type InsItem = { values: typeof students.$inferInsert; classId: number | null; pesantrenClass: string };
+      type UpdItem = {
+        id: number;
+        fullName: string;
+        nis: string | null;
+        gender: 'L' | 'P';
+        birthPlace: string;
+        birthDate: string;
+        currentClassId: number | null;
+        pesantrenClass: string;
+        parentName: string;
+        parentWhatsapp: string;
+        address: string;
+        matchedClassId: number | null;
+      };
+      const toInsert: InsItem[] = [];
+      const pendingInsertByNis = new Map<string, InsItem>();
+      const pendingUpdateById = new Map<number, UpdItem>();
 
-      try {
+      for (const row of validRows) {
+        const matchedClass = row.clsKey ? classByKey.get(row.clsKey) || null : null;
+        const nisKey = row.nis ? row.nis.toLowerCase() : '';
+        const existing = nisKey ? byNis.get(nisKey) || null : null;
         if (existing) {
           if (duplicateMode === 'skip') {
             skipped++;
             continue;
           }
-          const nextClassId = matchedClass?.id ?? existing.currentClassId;
-          const nextPesantrenClass = String(
-            r.pesantrenClass || matchedClass?.pesantrenLevel || existing.pesantrenClass || 'IV (Empat)'
+          const prev = pendingUpdateById.get(existing.id);
+          const nextPes = String(
+            row.pesantrenClass || matchedClass?.pesantrenLevel || prev?.pesantrenClass || existing.pesantrenClass || 'IV (Empat)'
           ).trim();
-          const updatedRow = (
-            await db
-              .update(students)
-              .set({
-                fullName,
-                nis: nis ?? existing.nis,
-                gender,
-                birthPlace: String(r.birthPlace || existing.birthPlace || '').trim(),
-                birthDate: String(r.birthDate || existing.birthDate || '').trim(),
-                currentClassId: nextClassId,
-                pesantrenClass: nextPesantrenClass,
-                parentName: String(r.parentName || existing.parentName || '').trim(),
-                parentWhatsapp: String(r.parentWhatsapp || existing.parentWhatsapp || '').trim(),
-                address: String(r.address || existing.address || '').trim(),
-                updatedAt: new Date(),
-              })
-              .where(eq(students.id, existing.id))
-              .returning()
-          )[0];
-
-          if (updatedRow && nis) {
-            byNis.set(nis.toLowerCase(), updatedRow);
+          pendingUpdateById.set(existing.id, {
+            id: existing.id,
+            fullName: row.fullName,
+            nis: row.nis ?? prev?.nis ?? existing.nis,
+            gender: row.gender,
+            birthPlace: row.birthPlace || prev?.birthPlace || existing.birthPlace || '',
+            birthDate: row.birthDate || prev?.birthDate || existing.birthDate || '',
+            currentClassId: matchedClass?.id ?? prev?.currentClassId ?? existing.currentClassId,
+            pesantrenClass: nextPes,
+            parentName: row.parentName || prev?.parentName || existing.parentName || '',
+            parentWhatsapp: row.parentWhatsapp || prev?.parentWhatsapp || existing.parentWhatsapp || '',
+            address: row.address || prev?.address || existing.address || '',
+            matchedClassId: matchedClass?.id ?? prev?.matchedClassId ?? null,
+          });
+          updated++;
+        } else if (nisKey && pendingInsertByNis.has(nisKey)) {
+          if (duplicateMode === 'skip') {
+            skipped++;
+            continue;
           }
-
-          if (matchedClass) {
-            await db
-              .insert(studentEnrollments)
-              .values({
-                studentId: existing.id,
-                classId: matchedClass.id,
-                academicYearId: targetYear.id,
-                pesantrenClass: nextPesantrenClass,
-                status: 'active',
-                isDemo: false,
-              })
-              .onConflictDoUpdate({
-                target: [studentEnrollments.studentId, studentEnrollments.academicYearId],
-                set: {
-                  classId: matchedClass.id,
-                  pesantrenClass: nextPesantrenClass,
-                },
-              });
-          }
+          const prevIns = pendingInsertByNis.get(nisKey)!;
+          prevIns.values = {
+            ...prevIns.values,
+            fullName: row.fullName,
+            gender: row.gender,
+            currentClassId: matchedClass?.id ?? prevIns.values.currentClassId ?? null,
+          };
+          if (matchedClass) prevIns.classId = matchedClass.id;
           updated++;
         } else {
-          const entryYearNum = Number(r.entryYear);
-          const created = (
-            await db
-              .insert(students)
-              .values({
-                fullName,
-                nis,
-                nism: null,
-                nisn: null,
-                gender,
-                birthPlace: String(r.birthPlace || '').trim(),
-                birthDate: String(r.birthDate || '').trim(),
-                currentClassId: matchedClass?.id ?? null,
-                pesantrenClass: String(r.pesantrenClass || matchedClass?.pesantrenLevel || 'IV (Empat)').trim(),
-                parentName: String(r.parentName || '').trim(),
-                parentWhatsapp: String(r.parentWhatsapp || '').trim(),
-                address: String(r.address || '').trim(),
-                status: 'active',
-                entryYear:
-                  Number.isFinite(entryYearNum) && entryYearNum >= 2000
-                    ? entryYearNum
-                    : new Date().getFullYear(),
-                isDemo: false,
-              })
-              .returning()
-          )[0];
-
-          if (nis) byNis.set(nis.toLowerCase(), created);
-
-          if (matchedClass) {
-            await db
-              .insert(studentEnrollments)
-              .values({
-                studentId: created.id,
-                classId: matchedClass.id,
-                academicYearId: targetYear.id,
-                pesantrenClass: created.pesantrenClass || matchedClass.pesantrenLevel || 'IV (Empat)',
-                status: 'active',
-                isDemo: false,
-              })
-              .onConflictDoNothing();
-          }
+          const pes = row.pesantrenClass || matchedClass?.pesantrenLevel || 'IV (Empat)';
+          const entry: InsItem = {
+            values: {
+              fullName: row.fullName,
+              nis: row.nis,
+              nism: null,
+              nisn: null,
+              gender: row.gender,
+              birthPlace: row.birthPlace,
+              birthDate: row.birthDate,
+              currentClassId: matchedClass?.id ?? null,
+              pesantrenClass: pes,
+              parentName: row.parentName,
+              parentWhatsapp: row.parentWhatsapp,
+              address: row.address,
+              status: 'active',
+              entryYear: row.entryYear,
+              isDemo: false,
+            },
+            classId: matchedClass?.id ?? null,
+            pesantrenClass: pes,
+          };
+          toInsert.push(entry);
+          if (nisKey) pendingInsertByNis.set(nisKey, entry);
           imported++;
         }
-      } catch (rowErr) {
-        errors.push({
-          row: rowNum,
-          message:
-            rowErr instanceof Error
-              ? `Gagal memproses baris: ${rowErr.message.slice(0, 80)}`
-              : 'Data baris tidak valid.',
-        });
       }
-    }
+
+      const enrollMap = new Map<number, typeof studentEnrollments.$inferInsert>();
+      const now = new Date();
+      for (const batch of chunkList(toInsert, 100)) {
+        const created = await tx
+          .insert(students)
+          .values(batch.map((b) => b.values))
+          .returning({ id: students.id, currentClassId: students.currentClassId, pesantrenClass: students.pesantrenClass });
+        for (let idx = 0; idx < created.length; idx++) {
+          const c = created[idx];
+          const cid = batch[idx]?.classId ?? c.currentClassId;
+          if (cid) {
+            enrollMap.set(c.id, {
+              studentId: c.id,
+              classId: cid,
+              academicYearId: targetYear!.id,
+              pesantrenClass: c.pesantrenClass || batch[idx]?.pesantrenClass || 'IV (Empat)',
+              status: 'active',
+              isDemo: false,
+            });
+          }
+        }
+      }
+
+      for (const batch of chunkList(Array.from(pendingUpdateById.values()), 100)) {
+        const tuples = batch.map(
+          (u) =>
+            sql`(${u.id}::int, ${u.fullName}::text, ${u.nis}::text, ${u.gender}::text, ${u.birthPlace}::text, ${u.birthDate}::text, ${u.currentClassId}::int, ${u.pesantrenClass}::text, ${u.parentName}::text, ${u.parentWhatsapp}::text, ${u.address}::text, ${now}::timestamp)`
+        );
+        await tx.execute(sql`
+          UPDATE students AS s
+          SET
+            full_name = v.full_name,
+            nis = v.nis,
+            gender = v.gender,
+            birth_place = v.birth_place,
+            birth_date = v.birth_date,
+            current_class_id = v.current_class_id,
+            pesantren_class = v.pesantren_class,
+            parent_name = v.parent_name,
+            parent_whatsapp = v.parent_whatsapp,
+            address = v.address,
+            updated_at = v.updated_at
+          FROM (VALUES ${sql.join(tuples, sql`, `)}) AS v(
+            id, full_name, nis, gender, birth_place, birth_date,
+            current_class_id, pesantren_class, parent_name, parent_whatsapp, address, updated_at
+          )
+          WHERE s.id = v.id
+        `);
+        for (const u of batch) {
+          if (u.matchedClassId) {
+            enrollMap.set(u.id, {
+              studentId: u.id,
+              classId: u.matchedClassId,
+              academicYearId: targetYear!.id,
+              pesantrenClass: u.pesantrenClass,
+              status: 'active',
+              isDemo: false,
+            });
+          }
+        }
+      }
+
+      for (const batch of chunkList(Array.from(enrollMap.values()), 100)) {
+        await tx
+          .insert(studentEnrollments)
+          .values(batch)
+          .onConflictDoUpdate({
+            target: [studentEnrollments.studentId, studentEnrollments.academicYearId],
+            set: {
+              classId: sql`excluded.class_id`,
+              pesantrenClass: sql`excluded.pesantren_class`,
+            },
+          });
+      }
+    });
 
     await writeAuditLog({
       session: req.session!,
@@ -2165,7 +2260,7 @@ coreRouter.post('/students/import', requireAuth, requireRole(['admin']), async (
       entityType: 'student',
       summary: `Impor Excel santri: ${imported} baru, ${updated} diperbarui, ${skipped} dilewati, ${createdClasses.length} kelas baru otomatis, ${errors.length} gagal`,
     });
-    broadcastEvent('data:changed', { entity: 'student' });
+    await broadcastEvent('data:changed', { entity: 'student' });
     res.json({
       imported,
       updated,
@@ -2851,130 +2946,199 @@ coreRouter.post('/teachers/import', requireAuth, requireRole(['admin']), async (
     }
 
     const duplicateMode = req.body?.duplicateMode === 'update' ? 'update' : 'skip';
-    const existingTeachers = await db.select().from(teachers);
-    const byCode = new Map<string, (typeof existingTeachers)[number]>();
-    for (const t of existingTeachers) {
-      if (t.teacherCode) byCode.set(t.teacherCode.trim().toLowerCase(), t);
-    }
-
     let imported = 0;
     let updated = 0;
     let skipped = 0;
     const errors: Array<{ row: number; message: string }> = [];
+    const profilesToRevoke: number[] = [];
+    const chunkList = <T,>(arr: T[], size = 100): T[][] => {
+      const out: T[][] = [];
+      for (let k = 0; k < arr.length; k += size) out.push(arr.slice(k, k + size));
+      return out;
+    };
 
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i] || {};
-      const rowNum = Number(r.rowNumber || i + 2);
-      const fullName = String(r.fullName || '').trim();
-      const teacherCode = String(r.teacherCode || '').trim();
-      const gender = normalizeGender(r.gender) || 'L';
-      const phone = String(r.phone || '').trim();
-      const statusStr = String(r.status || 'aktif').trim().toLowerCase();
-      const isActive = !(statusStr.includes('non') || statusStr === 'tidak' || statusStr === 'false' || statusStr === '0');
-
-      if (!fullName) {
-        errors.push({ row: rowNum, message: 'Nama guru kosong.' });
-        continue;
+    await db.transaction(async (tx) => {
+      const existingTeachers = await tx.select().from(teachers);
+      const byCode = new Map<string, (typeof existingTeachers)[number]>();
+      const usedCodes = new Set<string>();
+      for (const t of existingTeachers) {
+        if (t.teacherCode) {
+          const ck = t.teacherCode.trim().toLowerCase();
+          byCode.set(ck, t);
+          usedCodes.add(ck);
+        }
       }
 
-      // Match ONLY by explicit teacherCode (never blindly merge two different teachers who share a name)
-      const existing = teacherCode ? byCode.get(teacherCode.toLowerCase()) || null : null;
+      type TIns = {
+        fullName: string;
+        title: string;
+        teacherCode: string;
+        username: string;
+        gender: 'L' | 'P';
+        phone: string;
+        isActive: boolean;
+      };
+      type TUpd = {
+        id: number;
+        profileId: number | null;
+        fullName: string;
+        title: string;
+        gender: 'L' | 'P';
+        phone: string;
+        isActive: boolean;
+      };
 
-      try {
+      const toInsert: TIns[] = [];
+      const pendingInsertByCode = new Map<string, TIns>();
+      const pendingUpdateById = new Map<number, TUpd>();
+      let seq = usedCodes.size + 1;
+      const tsSuffix = Date.now().toString(36).slice(-5);
+
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i] || {};
+        const rowNum = Number(r.rowNumber || i + 2);
+        const fullName = String(r.fullName || '').trim();
+        const teacherCode = String(r.teacherCode || '').trim();
+        const gender = normalizeGender(r.gender) || 'L';
+        const phone = String(r.phone || '').trim();
+        const statusStr = String(r.status || 'aktif').trim().toLowerCase();
+        const isActive = !(statusStr.includes('non') || statusStr === 'tidak' || statusStr === 'false' || statusStr === '0');
+
+        if (!fullName) {
+          errors.push({ row: rowNum, message: 'Nama guru kosong.' });
+          continue;
+        }
+
+        const existing = teacherCode ? byCode.get(teacherCode.toLowerCase()) || null : null;
         if (existing) {
           if (duplicateMode === 'skip') {
             skipped++;
             continue;
           }
-          // Update metadata ONLY — NEVER touch passwordHash, pinSetAt, activatedAt, or active sessions!
-          const updatedRow = (
-            await db
-              .update(teachers)
-              .set({
-                fullName,
-                title: r.title !== undefined ? String(r.title).trim() : existing.title,
-                gender,
-                phone: phone || existing.phone || '',
-                isActive,
-                updatedAt: new Date(),
-              })
-              .where(eq(teachers.id, existing.id))
-              .returning()
-          )[0];
-          if (existing.profileId) {
-            await db
-              .update(profiles)
-              .set({
-                fullName: `${fullName}${updatedRow.title ? ', ' + updatedRow.title : ''}`,
-                phone: updatedRow.phone || '',
-                isActive,
-                updatedAt: new Date(),
-              })
-              .where(eq(profiles.id, existing.profileId));
-            if (!isActive) {
-              await revokeAllProfileSessions(existing.profileId);
-            }
-          }
-          if (updatedRow.teacherCode) {
-            byCode.set(updatedRow.teacherCode.toLowerCase(), updatedRow);
-          }
+          const prev = pendingUpdateById.get(existing.id);
+          pendingUpdateById.set(existing.id, {
+            id: existing.id,
+            profileId: existing.profileId,
+            fullName,
+            title: r.title !== undefined ? String(r.title).trim() : prev?.title ?? existing.title ?? '',
+            gender,
+            phone: phone || prev?.phone || existing.phone || '',
+            isActive,
+          });
           updated++;
         } else {
+          const codeKey = teacherCode.toLowerCase();
+          if (codeKey && pendingInsertByCode.has(codeKey)) {
+            if (duplicateMode === 'skip') {
+              skipped++;
+              continue;
+            }
+            const prevIns = pendingInsertByCode.get(codeKey)!;
+            prevIns.fullName = fullName;
+            if (r.title !== undefined) prevIns.title = String(r.title).trim();
+            prevIns.gender = gender;
+            if (phone) prevIns.phone = phone;
+            prevIns.isActive = isActive;
+            updated++;
+            continue;
+          }
           let finalCode = teacherCode;
           if (!finalCode) {
-            let seq = byCode.size + 1;
-            while (byCode.has(`gr-${String(seq).padStart(3, '0')}`)) seq++;
+            while (usedCodes.has(`gr-${String(seq).padStart(3, '0')}`)) seq++;
             finalCode = `GR-${String(seq).padStart(3, '0')}`;
+            seq++;
           }
-          const finalUser = `guru_${finalCode.toLowerCase().replace(/[^a-z0-9]/g, '')}_${Date.now().toString(36).slice(-4)}_${i}`;
-          const prof = (
-            await db
-              .insert(profiles)
-              .values({
-                username: finalUser,
-                email: null,
-                passwordHash: null, // Guru creates their own PIN via activation code!
-                mustChangePin: false,
-                fullName: `${fullName}${r.title ? ', ' + String(r.title).trim() : ''}`,
-                phone,
-                isActive,
-                isDemo: false,
-              })
-              .returning()
-          )[0];
-
-          await db.insert(userRoles).values({ profileId: prof.id, role: 'teacher' }).onConflictDoNothing();
-
-          const createdTeacher = (
-            await db
-              .insert(teachers)
-              .values({
-                profileId: prof.id,
-                fullName,
-                title: String(r.title || '').trim(),
-                teacherCode: finalCode,
-                gender,
-                phone,
-                email: '',
-                username: finalUser,
-                isActive,
-                isDemo: false,
-              })
-              .returning()
-          )[0];
-
-          byCode.set(finalCode.toLowerCase(), createdTeacher);
+          usedCodes.add(finalCode.toLowerCase());
+          const finalUser = `guru_${finalCode.toLowerCase().replace(/[^a-z0-9]/g, '')}_${tsSuffix}_${i}`;
+          const entry: TIns = {
+            fullName,
+            title: String(r.title || '').trim(),
+            teacherCode: finalCode,
+            username: finalUser,
+            gender,
+            phone,
+            isActive,
+          };
+          toInsert.push(entry);
+          pendingInsertByCode.set(finalCode.toLowerCase(), entry);
           imported++;
         }
-      } catch (rowErr) {
-        errors.push({
-          row: rowNum,
-          message:
-            rowErr instanceof Error
-              ? `Baris tidak valid: ${rowErr.message.slice(0, 80)}`
-              : 'Gagal memproses baris guru.',
-        });
       }
+
+      const now = new Date();
+      for (const batch of chunkList(toInsert, 100)) {
+        const createdProfs = await tx
+          .insert(profiles)
+          .values(
+            batch.map((item) => ({
+              username: item.username,
+              email: null,
+              passwordHash: null,
+              mustChangePin: false,
+              fullName: `${item.fullName}${item.title ? ', ' + item.title : ''}`,
+              phone: item.phone,
+              isActive: item.isActive,
+              isDemo: false,
+            }))
+          )
+          .returning({ id: profiles.id, username: profiles.username });
+
+        const profIdMap = new Map<string, number>();
+        for (const p of createdProfs) {
+          if (p.username) profIdMap.set(p.username, p.id);
+        }
+        if (createdProfs.length > 0) {
+          await tx
+            .insert(userRoles)
+            .values(createdProfs.map((p) => ({ profileId: p.id, role: 'teacher' as const })))
+            .onConflictDoNothing();
+        }
+        await tx.insert(teachers).values(
+          batch.map((item) => ({
+            profileId: profIdMap.get(item.username) ?? null,
+            fullName: item.fullName,
+            title: item.title,
+            teacherCode: item.teacherCode,
+            gender: item.gender,
+            phone: item.phone,
+            email: '',
+            username: item.username,
+            isActive: item.isActive,
+            isDemo: false,
+          }))
+        );
+      }
+
+      for (const batch of chunkList(Array.from(pendingUpdateById.values()), 100)) {
+        const tTuples = batch.map(
+          (u) =>
+            sql`(${u.id}::int, ${u.fullName}::text, ${u.title}::text, ${u.gender}::text, ${u.phone}::text, ${u.isActive}::boolean, ${now}::timestamp)`
+        );
+        await tx.execute(sql`
+          UPDATE teachers AS t
+          SET full_name = v.full_name, title = v.title, gender = v.gender, phone = v.phone, is_active = v.is_active, updated_at = v.updated_at
+          FROM (VALUES ${sql.join(tTuples, sql`, `)}) AS v(id, full_name, title, gender, phone, is_active, updated_at)
+          WHERE t.id = v.id
+        `);
+        const profUpds = batch.filter((u) => u.profileId);
+        if (profUpds.length > 0) {
+          const pTuples = profUpds.map((u) => {
+            if (!u.isActive && u.profileId) profilesToRevoke.push(u.profileId);
+            const disp = `${u.fullName}${u.title ? ', ' + u.title : ''}`;
+            return sql`(${u.profileId}::int, ${disp}::text, ${u.phone}::text, ${u.isActive}::boolean, ${now}::timestamp)`;
+          });
+          await tx.execute(sql`
+            UPDATE profiles AS p
+            SET full_name = v.full_name, phone = v.phone, is_active = v.is_active, updated_at = v.updated_at
+            FROM (VALUES ${sql.join(pTuples, sql`, `)}) AS v(id, full_name, phone, is_active, updated_at)
+            WHERE p.id = v.id
+          `);
+        }
+      }
+    });
+
+    for (const pid of profilesToRevoke) {
+      await revokeAllProfileSessions(pid);
     }
 
     await writeAuditLog({
@@ -2984,7 +3148,7 @@ coreRouter.post('/teachers/import', requireAuth, requireRole(['admin']), async (
       entityType: 'teacher',
       summary: `Impor Excel guru: ${imported} baru, ${updated} diperbarui, ${skipped} dilewati, ${errors.length} gagal`,
     });
-    broadcastEvent('data:changed', { entity: 'teacher' });
+    await broadcastEvent('data:changed', { entity: 'teacher' });
     res.json({ imported, updated, skipped, failed: errors.length, errors });
   } catch (error) {
     console.error('Import teachers error:', error);
@@ -3007,153 +3171,185 @@ coreRouter.post('/teachers/assignments/import', requireAuth, requireRole(['admin
       targetYear = await ensureActiveAcademicYearForImport();
     }
 
-    const [allTeachers, allClasses, allSubjs] = await Promise.all([
-      db.select().from(teachers),
-      db.select().from(classes).where(eq(classes.academicYearId, targetYear.id)),
-      db.select().from(subjects).where(eq(subjects.isActive, true)),
-    ]);
-
-    const teacherByCode = new Map<string, (typeof allTeachers)[number]>();
-    const teachersByName = new Map<string, Array<(typeof allTeachers)[number]>>();
-    for (const t of allTeachers) {
-      if (t.teacherCode) teacherByCode.set(t.teacherCode.trim().toLowerCase(), t);
-      const nk = t.fullName.trim().toLowerCase();
-      const list = teachersByName.get(nk) || [];
-      list.push(t);
-      teachersByName.set(nk, list);
-    }
-
-    const classByKey = new Map<string, (typeof allClasses)[number]>();
-    for (const c of allClasses) {
-      classByKey.set(`${c.name.trim().toLowerCase()}::${(c.genderGroup || 'L').toUpperCase()}`, c);
-    }
-
-    const subjByName = new Map<string, (typeof allSubjs)[number]>();
-    const subjByCode = new Map<string, (typeof allSubjs)[number]>();
-    for (const s of allSubjs) {
-      subjByName.set(s.name.trim().toLowerCase(), s);
-      subjByCode.set(s.code.trim().toLowerCase(), s);
-    }
-
     let assignedSubjects = 0;
     let assignedHomerooms = 0;
     const createdClasses: string[] = [];
     const errors: Array<{ row: number; message: string }> = [];
+    const chunkList = <T,>(arr: T[], size = 100): T[][] => {
+      const out: T[][] = [];
+      for (let k = 0; k < arr.length; k += size) out.push(arr.slice(k, k + size));
+      return out;
+    };
 
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i] || {};
-      const rowNum = Number(r.rowNumber || i + 2);
-      const tCode = String(r.teacherCode || '').trim().toLowerCase();
-      const tName = String(r.teacherName || '').trim().toLowerCase();
-      const subjRaw = String(r.subjectName || '').trim();
-      const className = String(r.className || '').trim();
-      const genderGroup = normalizeGender(r.genderGroup) || 'L';
-      const isHomeroom = normalizeYesNo(r.isHomeroom);
+    await db.transaction(async (tx) => {
+      // Strictly sequential reads on single transaction client
+      const allTeachers = await tx.select().from(teachers);
+      const allClasses = await tx
+        .select()
+        .from(classes)
+        .where(eq(classes.academicYearId, targetYear!.id));
+      const allSubjs = await tx.select().from(subjects).where(eq(subjects.isActive, true));
 
-      let teacher: (typeof allTeachers)[number] | null = null;
-      if (tCode) {
-        teacher = teacherByCode.get(tCode) || null;
+      const teacherByCode = new Map<string, (typeof allTeachers)[number]>();
+      const teachersByName = new Map<string, Array<(typeof allTeachers)[number]>>();
+      for (const t of allTeachers) {
+        if (t.teacherCode) teacherByCode.set(t.teacherCode.trim().toLowerCase(), t);
+        const nk = t.fullName.trim().toLowerCase();
+        const list = teachersByName.get(nk) || [];
+        list.push(t);
+        teachersByName.set(nk, list);
       }
-      if (!teacher && tName) {
-        const matches = teachersByName.get(tName) || [];
-        if (matches.length === 1) {
-          teacher = matches[0];
-        } else if (matches.length > 1) {
-          errors.push({
-            row: rowNum,
-            message: `Terdapat lebih dari satu guru bernama "${r.teacherName}". Isi kolom Kode Guru agar tidak tertukar.`,
-          });
+
+      const classByKey = new Map<string, (typeof allClasses)[number]>();
+      for (const c of allClasses) {
+        classByKey.set(`${c.name.trim().toLowerCase()}::${(c.genderGroup || 'L').toUpperCase()}`, c);
+      }
+
+      const subjByName = new Map<string, (typeof allSubjs)[number]>();
+      const subjByCode = new Map<string, (typeof allSubjs)[number]>();
+      for (const s of allSubjs) {
+        subjByName.set(s.name.trim().toLowerCase(), s);
+        subjByCode.set(s.code.trim().toLowerCase(), s);
+      }
+
+      const missingClasses = new Map<string, { name: string; genderGroup: 'L' | 'P' }>();
+      const validRows: Array<{
+        rowNum: number;
+        teacher: (typeof allTeachers)[number];
+        clsKey: string;
+        subjRaw: string;
+        isHomeroom: boolean;
+      }> = [];
+
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i] || {};
+        const rowNum = Number(r.rowNumber || i + 2);
+        const tCode = String(r.teacherCode || '').trim().toLowerCase();
+        const tName = String(r.teacherName || '').trim().toLowerCase();
+        const subjRaw = String(r.subjectName || '').trim();
+        const className = String(r.className || '').trim();
+        const genderGroup = normalizeGender(r.genderGroup) || 'L';
+        const isHomeroom = normalizeYesNo(r.isHomeroom);
+
+        let teacher: (typeof allTeachers)[number] | null = null;
+        if (tCode) teacher = teacherByCode.get(tCode) || null;
+        if (!teacher && tName) {
+          const matches = teachersByName.get(tName) || [];
+          if (matches.length === 1) {
+            teacher = matches[0];
+          } else if (matches.length > 1) {
+            errors.push({
+              row: rowNum,
+              message: `Terdapat lebih dari satu guru bernama "${r.teacherName}". Isi kolom Kode Guru agar tidak tertukar.`,
+            });
+            continue;
+          }
+        }
+        if (!teacher) {
+          errors.push({ row: rowNum, message: `Guru "${r.teacherCode || r.teacherName || '-'}" tidak ditemukan.` });
           continue;
         }
+        if (!className) {
+          errors.push({ row: rowNum, message: 'Nama kelas kosong.' });
+          continue;
+        }
+        const clsKey = `${className.toLowerCase()}::${genderGroup}`;
+        if (!classByKey.has(clsKey) && !missingClasses.has(clsKey)) {
+          missingClasses.set(clsKey, { name: className, genderGroup });
+        }
+        validRows.push({ rowNum, teacher, clsKey, subjRaw, isHomeroom });
       }
 
-      if (!teacher) {
-        errors.push({ row: rowNum, message: `Guru "${r.teacherCode || r.teacherName || '-'}" tidak ditemukan.` });
-        continue;
-      }
-      if (!className) {
-        errors.push({ row: rowNum, message: 'Nama kelas kosong.' });
-        continue;
-      }
-
-      const clsKey = `${className.toLowerCase()}::${genderGroup}`;
-      let cls = classByKey.get(clsKey) || null;
-      if (!cls) {
-        cls = (
-          await db
-            .insert(classes)
-            .values({
-              name: className,
-              genderGroup,
-              pesantrenLevel: className,
-              levelOrder: classByKey.size + 1,
-              academicYearId: targetYear.id,
-              isActive: true,
-              isDemo: false,
-            })
-            .returning()
-        )[0];
-        for (const s of allSubjs) {
-          await db
-            .insert(classSubjects)
-            .values({
-              classId: cls.id,
+      if (missingClasses.size > 0) {
+        let nextOrder = classByKey.size + 1;
+        const clsPayloads = Array.from(missingClasses.values()).map((m) => ({
+          name: m.name,
+          genderGroup: m.genderGroup,
+          pesantrenLevel: m.name,
+          levelOrder: nextOrder++,
+          academicYearId: targetYear!.id,
+          isActive: true,
+          isDemo: false,
+        }));
+        const insertedClasses = await tx.insert(classes).values(clsPayloads).returning();
+        const csPayloads: Array<typeof classSubjects.$inferInsert> = [];
+        for (const nc of insertedClasses) {
+          const g: 'L' | 'P' = nc.genderGroup === 'P' ? 'P' : 'L';
+          classByKey.set(`${nc.name.trim().toLowerCase()}::${g}`, nc);
+          createdClasses.push(`${nc.name} (${g === 'P' ? 'Perempuan' : 'Laki-laki'})`);
+          for (const s of allSubjs) {
+            csPayloads.push({
+              classId: nc.id,
               subjectId: s.id,
               isRequired: true,
               displayOrder: s.displayOrder,
               isDemo: false,
-            })
-            .onConflictDoNothing();
+            });
+          }
         }
-        classByKey.set(clsKey, cls);
-        createdClasses.push(`${cls.name} (${genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'})`);
+        for (const chunk of chunkList(csPayloads, 250)) {
+          await tx.insert(classSubjects).values(chunk).onConflictDoNothing();
+        }
       }
 
-      if (subjRaw) {
-        const subj =
-          subjByName.get(subjRaw.toLowerCase()) ||
-          subjByCode.get(subjRaw.toLowerCase()) ||
-          allSubjs.find((s) => s.name.toLowerCase().includes(subjRaw.toLowerCase())) ||
-          null;
-        if (!subj) {
-          errors.push({ row: rowNum, message: `Mata pelajaran "${subjRaw}" tidak ditemukan.` });
-        } else {
-          await db
-            .insert(teacherAssignments)
-            .values({
-              teacherId: teacher.id,
+      const taPayloads: Array<typeof teacherAssignments.$inferInsert> = [];
+      const hrByClassId = new Map<number, typeof homeroomAssignments.$inferInsert>();
+      const homeroomRoleProfileIds = new Set<number>();
+
+      for (const vr of validRows) {
+        const cls = classByKey.get(vr.clsKey);
+        if (!cls) continue;
+        if (vr.subjRaw) {
+          const subj =
+            subjByName.get(vr.subjRaw.toLowerCase()) ||
+            subjByCode.get(vr.subjRaw.toLowerCase()) ||
+            allSubjs.find((s) => s.name.toLowerCase().includes(vr.subjRaw.toLowerCase())) ||
+            null;
+          if (!subj) {
+            errors.push({ row: vr.rowNum, message: `Mata pelajaran "${vr.subjRaw}" tidak ditemukan.` });
+          } else {
+            taPayloads.push({
+              teacherId: vr.teacher.id,
               classId: cls.id,
               subjectId: subj.id,
-              academicYearId: targetYear.id,
+              academicYearId: targetYear!.id,
               isDemo: false,
-            })
-            .onConflictDoNothing();
-          assignedSubjects++;
+            });
+            assignedSubjects++;
+          }
+        }
+        if (vr.isHomeroom) {
+          hrByClassId.set(cls.id, {
+            teacherId: vr.teacher.id,
+            classId: cls.id,
+            academicYearId: targetYear!.id,
+            isDemo: false,
+          });
+          if (vr.teacher.profileId) homeroomRoleProfileIds.add(vr.teacher.profileId);
+          assignedHomerooms++;
         }
       }
 
-      if (isHomeroom) {
-        await db
+      for (const batch of chunkList(taPayloads, 200)) {
+        await tx.insert(teacherAssignments).values(batch).onConflictDoNothing();
+      }
+      for (const batch of chunkList(Array.from(hrByClassId.values()), 100)) {
+        await tx
           .insert(homeroomAssignments)
-          .values({
-            teacherId: teacher.id,
-            classId: cls.id,
-            academicYearId: targetYear.id,
-            isDemo: false,
-          })
+          .values(batch)
           .onConflictDoUpdate({
             target: [homeroomAssignments.classId, homeroomAssignments.academicYearId],
-            set: { teacherId: teacher.id },
+            set: { teacherId: sql`excluded.teacher_id` },
           });
-        if (teacher.profileId) {
-          await db
-            .insert(userRoles)
-            .values({ profileId: teacher.profileId, role: 'homeroom' })
-            .onConflictDoNothing();
-        }
-        assignedHomerooms++;
       }
-    }
+      const rolePayloads = Array.from(homeroomRoleProfileIds).map((profileId) => ({
+        profileId,
+        role: 'homeroom' as const,
+      }));
+      for (const batch of chunkList(rolePayloads, 200)) {
+        await tx.insert(userRoles).values(batch).onConflictDoNothing();
+      }
+    });
 
     await writeAuditLog({
       session: req.session!,
@@ -3162,7 +3358,7 @@ coreRouter.post('/teachers/assignments/import', requireAuth, requireRole(['admin
       entityType: 'teacher',
       summary: `Impor Excel penugasan guru: ${assignedSubjects} mapel-kelas, ${assignedHomerooms} wali kelas, ${errors.length} gagal`,
     });
-    broadcastEvent('data:changed', { entity: 'teacher' });
+    await broadcastEvent('data:changed', { entity: 'teacher' });
     res.json({
       assignedSubjects,
       assignedHomerooms,

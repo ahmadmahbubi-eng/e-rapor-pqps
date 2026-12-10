@@ -129,6 +129,8 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
   };
 
   // Individual state
+  const [studentsLoadError, setStudentsLoadError] = useState<string | null>(null);
+  const [studentsReloadTick, setStudentsReloadTick] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedStudentId, setSelectedStudentId] = useState<number | null>(initialStudentId || null);
   const [selectedSubjectId, setSelectedSubjectId] = useState<number | null>(null);
@@ -192,6 +194,7 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
   useEffect(() => {
     const loadStudents = async () => {
       setLoadingStudents(true);
+      setStudentsLoadError(null);
       try {
         const list = await apiRequest<StudentDTO[]>(
           `/students?status=active&gender=${genderTab}`
@@ -204,13 +207,16 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
         }
       } catch (err) {
         console.error(err);
+        setStudentsLoadError(
+          err instanceof ApiError ? err.message : 'Gagal memuat daftar santri dari server.'
+        );
       } finally {
         setLoadingStudents(false);
       }
     };
     loadStudents();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeRole, genderTab, realtimeTick]);
+  }, [activeRole, genderTab, realtimeTick, studentsReloadTick]);
 
   const filteredStudents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -800,6 +806,18 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
             <div className="divide-y divide-[#EEF2F0] max-h-[340px] lg:max-h-[540px] overflow-y-auto -mx-2 px-2">
               {loadingStudents ? (
                 <p className="py-8 text-center text-xs text-[#55665F]">Memuat daftar santri...</p>
+              ) : studentsLoadError ? (
+                <div className="py-8 text-center space-y-2 px-3">
+                  <p className="text-xs font-bold text-red-700">Gagal memuat daftar santri</p>
+                  <p className="text-[11px] text-red-600">{studentsLoadError}</p>
+                  <button
+                    type="button"
+                    onClick={() => setStudentsReloadTick((t) => t + 1)}
+                    className="h-8 px-3 rounded-lg bg-[#0B4F35] text-white text-xs font-semibold hover:bg-[#073825]"
+                  >
+                    Muat Ulang
+                  </button>
+                </div>
               ) : filteredStudents.length === 0 ? (
                 <p className="py-8 text-center text-xs text-[#55665F]">
                   Santri tidak ditemukan untuk pencarian tersebut.

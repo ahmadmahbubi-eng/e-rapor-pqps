@@ -2,6 +2,7 @@ import express from 'express';
 import { sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { coreRouter } from './routes-core.ts';
+import { bulkRouter } from './routes-bulk.ts';
 import { academicRouter } from './routes-academic.ts';
 import { governanceRouter } from './routes-governance.ts';
 import { APP_VERSION } from '../shared/academic.ts';
@@ -84,6 +85,7 @@ export function createExpressApp(): express.Express {
 
   // Mount API routes
   app.use('/api', coreRouter);
+  app.use('/api', bulkRouter);
   app.use('/api', academicRouter);
   app.use('/api', governanceRouter);
 

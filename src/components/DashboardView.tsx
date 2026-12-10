@@ -8,6 +8,7 @@ import type { DashboardDataDTO, RoleType } from '../shared/types.ts';
 import {
   AlertTriangle,
   ArrowRight,
+  Bell,
   BookOpen,
   CheckCircle2,
   ClipboardEdit,
@@ -15,7 +16,9 @@ import {
   FileSpreadsheet,
   FileText,
   GraduationCap,
+  KeyRound,
   Printer,
+  Smartphone,
   Upload,
   Users,
 } from 'lucide-react';
@@ -26,6 +29,8 @@ interface DashboardViewProps {
   activeRole: RoleType;
   isHomeroom?: boolean;
   userName: string;
+  isInstalled?: boolean;
+  onInstallApp?: () => void;
   onNavigate: (menu: string, params?: Record<string, unknown>) => void;
 }
 
@@ -35,7 +40,7 @@ const GETTING_STARTED_STEPS = [
   'Impor Data Santri pada menu Data Santri — kelas putra & putri akan terbentuk otomatis.',
   'Impor Data Guru pada menu Data Guru (guru tidak perlu email atau password).',
   'Atur penugasan mengajar & wali kelas (bisa lewat Excel Penugasan atau klik langsung).',
-  'Buat Kode Aktivasi sekali pakai agar guru memilih namanya dan membuat PIN sendiri.',
+  'Buka Masa Pembuatan PIN Guru di menu Data Guru — guru cukup memilih namanya lalu langsung membuat PIN 6 angka sendiri.',
   'Guru mengisi nilai dari HP/laptop, lalu cetak atau unduh rapor F4 (PDF, Word, Excel).',
 ];
 
@@ -45,6 +50,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   activeRole,
   isHomeroom,
   userName,
+  isInstalled = false,
+  onInstallApp,
   onNavigate,
 }) => {
   const [downloadingTpl, setDownloadingTpl] = useState<string | null>(null);
@@ -165,9 +172,73 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </button>
               </>
             )}
+            {!isInstalled && onInstallApp && (
+              <button
+                type="button"
+                onClick={onInstallApp}
+                className="h-12 px-4 rounded-xl border-2 border-[#0B4F35]/30 bg-[#EBF4F0] text-[#0B4F35] text-sm font-bold hover:bg-[#DCECE5] transition-colors flex items-center gap-2 whitespace-nowrap"
+              >
+                <Smartphone className="w-4 h-4" />
+                Instal Aplikasi
+              </button>
+            )}
           </div>
         </div>
       </div>
+
+      {/* Admin Notification: Teacher PIN Activation Status & Recent Activations */}
+      {isAdmin && data.teacherPinStatus && data.teacherPinStatus.totalActiveTeachers > 0 && (
+        <div className="bg-white border border-[#E2E8E5] rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Bell className="w-4 h-4 text-[#0B4F35]" />
+              <span className="text-sm font-bold text-[#111815]">
+                Status Aktivasi PIN Guru
+              </span>
+              <span
+                className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
+                  data.teacherPinStatus.activationOpen
+                    ? 'bg-[#EBF4F0] text-[#0B4F35]'
+                    : 'bg-amber-100 text-amber-900'
+                }`}
+              >
+                {data.teacherPinStatus.activationOpen
+                  ? 'Masa Pembuatan PIN: DIBUKA'
+                  : 'Masa Pembuatan PIN: DITUTUP'}
+              </span>
+            </div>
+            <p className="text-xs text-[#55665F]">
+              <strong>{data.teacherPinStatus.activatedTeachers}</strong> dari{' '}
+              <strong>{data.teacherPinStatus.totalActiveTeachers}</strong> guru aktif sudah memiliki
+              PIN
+              {data.teacherPinStatus.pendingPinTeachers > 0
+                ? ` · ${data.teacherPinStatus.pendingPinTeachers} guru belum membuat PIN.`
+                : ' · Alhamdulillah, semua guru aktif sudah memiliki PIN.'}
+            </p>
+            {data.teacherPinStatus.recentActivations.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {data.teacherPinStatus.recentActivations.slice(0, 5).map((act) => (
+                  <span
+                    key={`${act.teacherId}-${act.activatedAt}`}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F4FAF7] border border-[#0B4F35]/20 text-[11px] text-[#0B4F35] font-medium"
+                  >
+                    <KeyRound className="w-3 h-3" />
+                    {act.fullName} baru mengaktifkan PIN
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('teachers')}
+            className="h-10 px-4 rounded-xl border border-[#0B4F35]/30 bg-[#EBF4F0] text-[#0B4F35] text-xs font-bold hover:bg-[#DCECE5] flex items-center justify-center gap-1.5 shrink-0"
+          >
+            Kelola PIN Guru
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* KPI Metrics Grid */}
       {isAdmin ? (

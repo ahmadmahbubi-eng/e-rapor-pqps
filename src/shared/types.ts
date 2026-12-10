@@ -71,6 +71,7 @@ export interface AppSettings {
   customStudentFields: CustomStudentFieldDef[];
   allowAutoLockOnFinalize: boolean;
   sessionDurationDays: number;
+  teacherPinActivationOpen?: boolean;
 }
 
 export interface ReportConfigVersionDTO {
@@ -85,12 +86,59 @@ export interface BackupHistoryEntryDTO {
   id: string;
   createdAt: string;
   actorName: string;
-  type: 'manual_download' | 'pre_restore_snapshot' | 'restore_completed';
+  type:
+    | 'manual_download'
+    | 'pre_restore_snapshot'
+    | 'restore_completed'
+    | 'pre_bulk_delete'
+    | 'pre_replace_import';
   schemaVersion: string;
   checksum?: string;
   checksumShort?: string;
   note?: string;
   counts: Record<string, number>;
+}
+
+export interface SystemBackupSummaryDTO {
+  id: number;
+  backupType: string;
+  actorName: string;
+  schemaVersion: string;
+  checksumShort: string;
+  counts: Record<string, number>;
+  note: string;
+  createdAt: string;
+}
+
+export interface BulkDeletePreviewDTO {
+  entity: 'students' | 'teachers';
+  totalMatched: number;
+  safeToDeleteCount: number;
+  protectedCount: number;
+  finalizedReportCount: number;
+  excludedAdminCount?: number;
+  sampleItems: Array<{
+    id: number;
+    label: string;
+    sublabel?: string;
+    protected: boolean;
+    reason?: string;
+  }>;
+}
+
+export interface ImportPreviewDTO {
+  mode: 'add' | 'update' | 'replace_active';
+  totalRows: number;
+  validRows: number;
+  invalidRows: Array<{ row: number; reason: string }>;
+  toAddCount: number;
+  toUpdateCount: number;
+  toSkipCount: number;
+  toArchiveCount: number;
+  protectedArchiveCount: number;
+  sampleAdd: Array<{ key: string; name: string; extra?: string }>;
+  sampleUpdate: Array<{ key: string; name: string; extra?: string }>;
+  sampleArchive: Array<{ key: string; name: string; extra?: string; protected?: boolean }>;
 }
 
 export interface AdminAccountDTO {
@@ -178,7 +226,9 @@ export interface PublicTeacherPickerItem {
   teacherCode: string | null;
   hasPin: boolean;
   mustChangePin: boolean;
-  hasPendingActivationCode: boolean;
+  allowPinSetup: boolean;
+  canCreatePin: boolean;
+  hasPendingActivationCode?: boolean;
 }
 
 export interface GradeCategoryDTO {
@@ -261,10 +311,11 @@ export interface StudentDTO {
   parentWhatsapp: string;
   address: string;
   photoUrl: string;
-  status: 'active' | 'inactive' | 'alumni';
+  status: 'active' | 'inactive' | 'alumni' | 'archived';
   entryYear: number;
   isDemo: boolean;
   hasAcademicHistory?: boolean;
+  hasFinalizedReport?: boolean;
 }
 
 export type TeacherAccountStatus =
@@ -289,12 +340,14 @@ export interface TeacherDTO {
   accountStatus: TeacherAccountStatus;
   hasPin: boolean;
   mustChangePin: boolean;
+  allowPinSetup: boolean;
   activatedAt: string | null;
   pinSetAt: string | null;
   lastLoginAt: string | null;
   activeActivationCodeExpiry: string | null;
   activeActivationCodeHint: string | null;
   activeSessionCount: number;
+  hasAcademicHistory?: boolean;
   assignments: Array<{
     id: number;
     classId: number;
@@ -528,4 +581,15 @@ export interface DashboardDataDTO {
     total: number;
   }>;
   hasDemoData: boolean;
+  teacherPinStatus?: {
+    activationOpen: boolean;
+    totalActiveTeachers: number;
+    activatedTeachers: number;
+    pendingPinTeachers: number;
+    recentActivations: Array<{
+      teacherId: number;
+      fullName: string;
+      activatedAt: string;
+    }>;
+  };
 }

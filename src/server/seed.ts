@@ -55,7 +55,59 @@ export function ensureCoreSetup(): Promise<void> {
   return coreInitPromise;
 }
 
+async function ensureAdditiveV130Schema() {
+  // 100% aditif & idempoten — cek information_schema dulu agar aman pada role DB non-owner
+  try {
+    const colCheck = await db.execute(sql`
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'teachers' AND column_name = 'allow_pin_setup'
+      LIMIT 1
+    `);
+    if (colCheck.rows.length === 0) {
+      await db.execute(
+        sql`ALTER TABLE teachers ADD COLUMN IF NOT EXISTS allow_pin_setup BOOLEAN NOT NULL DEFAULT TRUE`
+      );
+    }
+
+    const tblCheck = await db.execute(sql`
+      SELECT 1 FROM information_schema.tables
+      WHERE table_schema = 'public' AND table_name = 'system_backups'
+      LIMIT 1
+    `);
+    if (tblCheck.rows.length === 0) {
+      await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS system_backups (
+          id SERIAL PRIMARY KEY,
+          backup_type TEXT NOT NULL DEFAULT 'pre_bulk_delete',
+          actor_profile_id INTEGER REFERENCES profiles(id) ON DELETE SET NULL,
+          actor_name TEXT NOT NULL,
+          schema_version TEXT NOT NULL DEFAULT '1.3',
+          checksum TEXT NOT NULL,
+          counts_json TEXT NOT NULL DEFAULT '{}',
+          payload_json TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+      `);
+      await db.execute(
+        sql`CREATE INDEX IF NOT EXISTS idx_students_status_gender_class ON students (status, gender, current_class_id)`
+      );
+      await db.execute(
+        sql`CREATE INDEX IF NOT EXISTS idx_system_backups_created_at ON system_backups (created_at DESC)`
+      );
+    }
+  } catch (err) {
+    // Jika user DB aplikasi tidak memiliki hak DDL (mis. role terbatas), migrasi dijalankan via SQL Editor / Drizzle push
+    console.warn(
+      'Catatan skema v1.3.0 (non-fatal): jalankan supabase/migrations/003_v1_3_0_neon_upgrade.sql bila kolom/tabel baru belum ada.',
+      err instanceof Error ? err.message : ''
+    );
+  }
+}
+
 async function runCoreSetup() {
+  await ensureAdditiveV130Schema();
+
   // 1. Default settings lembaga
   const existingSettings = await db.select().from(settings).limit(1);
   if (existingSettings.length === 0) {
@@ -65,6 +117,12 @@ async function runCoreSetup() {
         .values({ key, valueJson: JSON.stringify(val) })
         .onConflictDoNothing();
     }
+  } else {
+    // Pastikan kunci pengaturan v1.3.0 tersedia tanpa menimpa pengaturan lama
+    await db
+      .insert(settings)
+      .values({ key: 'teacherPinActivationOpen', valueJson: 'true' })
+      .onConflictDoNothing();
   }
 
   // 2. Rentang predikat nilai default

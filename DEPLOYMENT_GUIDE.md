@@ -1,62 +1,61 @@
-# Panduan Deployment Produksi — E-RAPOR PQPS v1.2.0
+# Panduan Deployment & Pembaruan Produksi — E-RAPOR PQPS v1.3.0
 
-Panduan ini menjelaskan cara men-deploy **E-RAPOR PQPS v1.2.0** secara mandiri dan permanen menggunakan **GitHub + Supabase PostgreSQL + Vercel** tanpa bergantung pada Google AI Studio.
+Panduan ini menjelaskan cara memperbarui instalasi produksi **E-RAPOR PQPS** yang sudah berjalan di **GitHub + Neon PostgreSQL + Vercel** (`https://erapor.pqparasahabat.my.id`) maupun menyiapkan instalasi baru secara mandiri tanpa bergantung pada Google AI Studio.
 
----
-
-## 1. Persiapan Akun Lembaga
-
-Gunakan akun milik resmi **Pondok Qur'an Para Sahabat** (bukan akun pribadi pembuat pertama):
-1. **GitHub** (untuk menyimpan source code repository).
-2. **Supabase** (untuk database PostgreSQL & Realtime Broadcast).
-3. **Vercel** (untuk hosting frontend React + backend Express Serverless).
+> **PRINSIP KESELAMATAN DATA PRODUKSI**
+> Migrasi `v1.3.0` bersifat **100% aditif dan idempoten** (`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`). Tidak ada perintah `DROP TABLE`, `TRUNCATE`, atau reset data. Seluruh data santri, guru, kelas, nilai, rapor, dan akun Administrator yang sudah ada di Neon PostgreSQL tetap utuh.
 
 ---
 
-## 2. Siapkan Database di Supabase
+## A. Prosedur Upgrade Aman Produksi (v1.2.0 → v1.3.0 di Neon + Vercel)
 
-1. Buat proyek baru di Supabase (pilih region terdekat, misal **Singapore / `ap-southeast-1`**).
-2. Buka **SQL Editor** di Supabase Dashboard, lalu jalankan migrasi secara berurutan:
-   - `supabase/migrations/001_initial_erapor_pqps.sql`
-   - `supabase/migrations/002_v1_2_0_production_upgrade.sql`
-3. Ambil **Connection String (Transaction Pooler, port `6543`)** dari **Project Settings → Database → Connection String**.
-4. *(Opsional namun disarankan)* Ambil **Project URL** dan **anon / publishable key** dari **Project Settings → API** untuk sinkronisasi real-time antar guru.
+### Langkah 1: Backup Data Produksi Terlebih Dahulu (WAJIB)
+1. Login ke `https://erapor.pqparasahabat.my.id` sebagai Administrator Pondok.
+2. Buka **Pengaturan → Pengaturan Lanjutan → Backup, Sesi & PWA**.
+3. Klik **Unduh Backup JSON (SHA-256)** dan simpan file cadangan tersebut di komputer/Google Drive resmi pondok.
+4. *(Sangat disarankan di Neon)* Buat **Neon Branch** sementara dari branch `main` (misal `test-v130`) di Dashboard Neon untuk menguji SQL migrasi terlebih dahulu sebelum menjalankannya di branch produksi.
 
----
+### Langkah 2: Jalankan Migrasi SQL v1.3.0 di Neon SQL Editor
+1. Buka **Neon Console** → pilih proyek database E-RAPOR PQPS → buka **SQL Editor**.
+2. Salin seluruh isi file:
+   ```text
+   supabase/migrations/003_v1_3_0_neon_upgrade.sql
+   ```
+3. Jalankan (*Run*) pada branch produksi.
+4. Pastikan eksekusi selesai tanpa error. Migrasi ini hanya menambahkan:
+   - Kolom `teachers.allow_pin_setup BOOLEAN NOT NULL DEFAULT true`
+   - Tabel `system_backups` untuk menyimpan snapshot cadangan otomatis sebelum hapus massal / impor ganti daftar aktif
+   - Indeks performa `idx_students_status_gender_class` dan `idx_system_backups_created_at`
+   - Kunci pengaturan default `teacher_pin_activation_open = 'true'` (hanya jika belum ada)
+   - Pembaruan `app_version` ke `1.3.0`
 
-## 3. Deploy ke Vercel
-
-1. Push source code ke repository GitHub resmi pondok.
-2. Buka **Vercel → Add New Project → Import** repository tersebut.
-3. Konfigurasi build otomatis terbaca dari `vercel.json` dan `package.json`:
+### Langkah 3: Push Kode Terbaru ke GitHub & Deploy ke Vercel
+1. Pastikan seluruh perubahan `v1.3.0` sudah di-commit dan di-push ke repository GitHub resmi pondok.
+2. Vercel otomatis memicu build produksi dari `vercel.json` dan `package.json`:
    - Build Command: `npm run build`
    - Output Directory: `dist`
-   - API Serverless: `api/index.ts` (seluruh rute `/api/*` diarahkan otomatis)
-4. Tambahkan **Environment Variables** di Vercel (lihat `.env.example`):
-   - `APP_URL` = `https://domain-pondok-anda.vercel.app`
-   - `DATABASE_URL` = connection string Supabase Transaction Pooler (`port 6543`, `?sslmode=require`)
-   - `SESSION_SECRET` = string acak minimal 32 karakter (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`)
-   - `INITIAL_ADMIN_PASSWORD` = kata sandi awal Administrator resmi (minimal 8 karakter; hapus setelah akun aktif)
-   - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` *(untuk real-time)*
+   - Serverless API: `api/index.ts` (semua rute `/api/*` diarahkan otomatis)
+3. Verifikasi Environment Variables di Vercel **tidak berubah** dan tetap berisi:
+   - `APP_URL` = `https://erapor.pqparasahabat.my.id`
+   - `DATABASE_URL` = connection string Neon PostgreSQL (`?sslmode=require`)
+   - `SESSION_SECRET` = kunci acak minimal 32 karakter
    - `NODE_ENV` = `production`
-5. Klik **Deploy**.
+   - *(Pastikan `INITIAL_ADMIN_PASSWORD` sudah dihapus dari Vercel bila akun Administrator resmi sudah aktif.)*
+
+### Langkah 4: Verifikasi Pasca-Deploy di Produksi
+1. Cek `https://erapor.pqparasahabat.my.id/api/health` → pastikan `status: "ok"` dan `version: "1.3.0"`.
+2. Login sebagai Administrator dan pastikan seluruh **data santri, guru, kelas, mapel, dan nilai eksisting tetap utuh**.
+3. Buka **Data Guru** → cek panel **Masa Pembuatan PIN Guru** (terbuka saat masa aktivasi guru, dan dapat ditutup kapan saja setelah semua guru selesai membuat PIN).
+4. Uji **Instal Aplikasi (PWA)** pada HP Android (Chrome), iPhone/iPad (Safari), dan Laptop (Chrome/Edge).
 
 ---
 
-## 4. Aktivasi Otomatis Akun Administrator Resmi Pondok
+## B. Instalasi Baru dari Awal (Jika Memulai Database Kosong)
 
-Saat database produksi pertama kali aktif dengan `INITIAL_ADMIN_PASSWORD` terpasang:
-1. Aplikasi otomatis membuat akun **Administrator PQPS** (`sekolahquranparasahabat@gmail.com`) dengan hashing `scrypt` + salt unik, hak akses penuh, dan status aktif.
-2. Setelah akun terbentuk, proses bootstrap otomatis **dikunci permanen** (`official_admin_bootstrapped = true`) sehingga pembaruan aplikasi atau deploy ulang tidak akan membuat akun ganda maupun mereset kata sandi.
-3. Buka aplikasi → pilih **Masuk sebagai Admin** → login menggunakan email resmi dan kata sandi awal.
-4. Segera **hapus** variabel `INITIAL_ADMIN_PASSWORD` dari Vercel Environment Variables jika sudah tidak diperlukan.
-5. Ubah email atau kata sandi kapan saja melalui **Pengaturan → Pengaturan Akun**, dan tambahkan administrator cadangan untuk regenerasi pengurus melalui **Pengaturan → Pengaturan Lanjutan → Kelola Admin**.
-
----
-
-## 5. Verifikasi Pasca-Deployment
-
-- Cek `GET /api/health` mengembalikan `status: "ok"` dan `version: "1.2.0"`.
-- Pastikan tidak ada data dummy di halaman Beranda/Santri/Guru.
-- Pastikan aplikasi dapat diinstal sebagai **PWA** pada HP Android (Chrome → *Install App*) dan iPhone/iPad (Safari → *Add to Home Screen*) karena berjalan di HTTPS Vercel.
-- Lakukan uji unduh 3 template Excel, uji login guru via kode aktivasi & PIN, dan uji unduh PDF/Word/Excel F4.
+1. Buat database PostgreSQL baru di **Neon** (atau Supabase).
+2. Jalankan migrasi SQL secara berurutan di SQL Editor:
+   - `supabase/migrations/001_initial_erapor_pqps.sql`
+   - `supabase/migrations/002_v1_2_0_production_upgrade.sql`
+   - `supabase/migrations/003_v1_3_0_neon_upgrade.sql`
+3. Pasang Environment Variables di Vercel (`APP_URL`, `DATABASE_URL`, `SESSION_SECRET`, `INITIAL_ADMIN_PASSWORD`, `NODE_ENV=production`) lalu deploy.
+4. Setelah akun Administrator resmi (`sekolahquranparasahabat@gmail.com`) terbentuk otomatis, segera hapus `INITIAL_ADMIN_PASSWORD` dari Vercel Environment Variables.

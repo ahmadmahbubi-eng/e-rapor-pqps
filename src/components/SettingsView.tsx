@@ -8,6 +8,7 @@ import type {
   GradeCategoryDTO,
   ReportConfigVersionDTO,
   SubjectDTO,
+  SystemBackupSummaryDTO,
   UserSession,
 } from '../shared/types.ts';
 import { SettingsGovernancePanel } from './SettingsGovernancePanel.tsx';
@@ -80,6 +81,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [logFilter, setLogFilter] = useState('all');
   const [reportVersions, setReportVersions] = useState<ReportConfigVersionDTO[]>([]);
   const [backupHistory, setBackupHistory] = useState<BackupHistoryEntryDTO[]>([]);
+  const [backupSnapshots, setBackupSnapshots] = useState<SystemBackupSummaryDTO[]>([]);
+  const [restoreSnapshotTarget, setRestoreSnapshotTarget] = useState<SystemBackupSummaryDTO | null>(null);
+  const [snapshotRestorePassword, setSnapshotRestorePassword] = useState('');
+  const [snapshotRestoreConfirm, setSnapshotRestoreConfirm] = useState('');
   const [lastBackupAt, setLastBackupAt] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [restorePreview, setRestorePreview] = useState<{
@@ -166,14 +171,69 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const loadBackupHistory = async () => {
     if (!isSuperAdmin) return;
     try {
-      const res = await apiRequest<{
-        lastBackupAt: string | null;
-        history: BackupHistoryEntryDTO[];
-      }>('/backup/history');
+      const [res, snaps] = await Promise.all([
+        apiRequest<{
+          lastBackupAt: string | null;
+          history: BackupHistoryEntryDTO[];
+        }>('/backup/history'),
+        apiRequest<SystemBackupSummaryDTO[]>('/backup/snapshots').catch(() => []),
+      ]);
       setLastBackupAt(res.lastBackupAt || null);
       setBackupHistory(res.history || []);
+      setBackupSnapshots(snaps || []);
     } catch {
       // ignore
+    }
+  };
+
+  const handleDownloadSnapshot = async (snap: SystemBackupSummaryDTO) => {
+    setBusy(true);
+    try {
+      const data = await apiRequest<Record<string, unknown>>(
+        `/backup/snapshots/${snap.id}/download`
+      );
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Snapshot_${snap.id}_ERAPOR_PQPS_${snap.createdAt.slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('success', `Snapshot cadangan #${snap.id} berhasil diunduh.`);
+    } catch (err) {
+      showToast('error', err instanceof ApiError ? err.message : 'Gagal mengunduh snapshot.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExecuteSnapshotRestore = async () => {
+    if (!restoreSnapshotTarget) return;
+    setBusy(true);
+    try {
+      const res = await apiRequest<{ message?: string }>(
+        `/backup/snapshots/${restoreSnapshotTarget.id}/restore`,
+        {
+          method: 'POST',
+          body: {
+            confirmText: snapshotRestoreConfirm.trim(),
+            currentPassword: snapshotRestorePassword,
+          },
+        }
+      );
+      setRestoreSnapshotTarget(null);
+      setSnapshotRestorePassword('');
+      setSnapshotRestoreConfirm('');
+      showToast('success', res.message || 'Database berhasil dipulihkan dari snapshot.');
+      await loadBackupHistory();
+      onDataMutated();
+    } catch (err) {
+      showToast(
+        'error',
+        err instanceof ApiError ? err.message : 'Gagal memulihkan database dari snapshot.'
+      );
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1774,6 +1834,124 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
             </div>
+          </div>
+
+          {/* Automatic Restorable Snapshots (Pre-Delete & Pre-Replace) */}
+          <div className="bg-white border border-[#E2E8E5] rounded-2xl p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-sm font-bold text-[#111815]">
+                  Snapshot Cadangan Otomatis (Siap Unduh & Pulihkan)
+                </h4>
+                <p className="text-xs text-[#55665F]">
+                  Otomatis tersimpan sebelum penghapusan massal atau impor mode Ganti Daftar Aktif.
+                </p>
+              </div>
+              <span className="text-[11px] font-mono-num text-[#0B4F35] font-semibold">
+                {backupSnapshots.length} snapshot tersedia
+              </span>
+            </div>
+
+            {backupSnapshots.length === 0 ? (
+              <p className="text-xs text-[#55665F]">
+                Belum ada snapshot otomatis yang tersimpan.
+              </p>
+            ) : (
+              <div className="divide-y divide-[#EEF2F0] border border-[#E2E8E5] rounded-xl overflow-hidden">
+                {backupSnapshots.slice(0, 12).map((snap) => (
+                  <div
+                    key={snap.id}
+                    className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs bg-white"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-[#111815]">
+                        #{snap.id} · {snap.note || snap.backupType}
+                      </p>
+                      <p className="text-[11px] text-[#55665F]">
+                        {new Date(snap.createdAt).toLocaleString('id-ID')} · Oleh {snap.actorName} ·
+                        SHA: <span className="font-mono-num">{snap.checksumShort}</span> ·{' '}
+                        {snap.counts.students || 0} santri, {snap.counts.teachers || 0} guru,{' '}
+                        {snap.counts.grades || 0} nilai
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleDownloadSnapshot(snap)}
+                        className="h-8 px-3 rounded-lg border border-[#CBD5D0] bg-white hover:bg-[#F6F8F7] text-[#111815] text-xs font-semibold inline-flex items-center gap-1"
+                      >
+                        <Download className="w-3.5 h-3.5 text-[#0B4F35]" />
+                        Unduh JSON
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setRestoreSnapshotTarget(snap);
+                          setSnapshotRestorePassword('');
+                          setSnapshotRestoreConfirm('');
+                        }}
+                        className="h-8 px-3 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold inline-flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Pulihkan
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {restoreSnapshotTarget && (
+              <div className="p-4 rounded-xl border border-amber-300 bg-amber-50/80 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-[#111815]">
+                      Pulihkan dari Snapshot #{restoreSnapshotTarget.id} ({restoreSnapshotTarget.note})
+                    </p>
+                    <p className="text-[11px] text-[#55665F] mt-0.5">
+                      Checksum SHA-256 akan diverifikasi otomatis sebelum pemulihan dijalankan.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRestoreSnapshotTarget(null)}
+                    className="text-xs text-[#55665F] underline"
+                  >
+                    Batal
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="password"
+                    value={snapshotRestorePassword}
+                    onChange={(e) => setSnapshotRestorePassword(e.target.value)}
+                    placeholder="Kata sandi Admin Anda"
+                    className="h-10 px-3 rounded-lg border border-amber-300 bg-white text-xs"
+                  />
+                  <input
+                    type="text"
+                    value={snapshotRestoreConfirm}
+                    onChange={(e) => setSnapshotRestoreConfirm(e.target.value)}
+                    placeholder="Ketik PULIHKAN_DATA"
+                    className="h-10 px-3 rounded-lg border border-amber-300 bg-white text-xs font-mono-num"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={
+                    busy ||
+                    snapshotRestoreConfirm.trim() !== 'PULIHKAN_DATA' ||
+                    !snapshotRestorePassword
+                  }
+                  onClick={handleExecuteSnapshotRestore}
+                  className="w-full h-10 px-4 rounded-lg bg-[#0B4F35] text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  Verifikasi Sandi & Pulihkan Snapshot #{restoreSnapshotTarget.id}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Backup History Log */}

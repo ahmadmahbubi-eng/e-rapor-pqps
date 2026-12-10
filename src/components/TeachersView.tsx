@@ -11,25 +11,34 @@ import {
 } from '../lib/excelUtils.ts';
 import type {
   AcademicYearDTO,
+  BulkDeletePreviewDTO,
   ClassDTO,
   GenderGroup,
+  ImportPreviewDTO,
   SubjectDTO,
   TeacherAccountStatus,
   TeacherDTO,
 } from '../shared/types.ts';
+import { BulkActionModal } from './BulkActionModal.tsx';
+import { ExcelDropzone } from './ExcelDropzone.tsx';
 import {
+  Archive,
   BookOpenCheck,
-  Check,
-  Copy,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Edit2,
   FileSpreadsheet,
   KeyRound,
+  Lock,
+  LockOpen,
   LogOut,
   Plus,
   RotateCcw,
   Search,
   ShieldAlert,
+  Trash2,
   Upload,
   UserCheck,
   X,
@@ -43,10 +52,18 @@ interface TeachersViewProps {
   onDataMutated: () => void;
 }
 
+interface BulkScopePayload {
+  scope: 'selected' | 'filtered' | 'all';
+  ids?: number[];
+  statusFilter?: string;
+  gender?: 'L' | 'P' | 'all';
+  q?: string;
+}
+
 const STATUS_BADGE: Record<TeacherAccountStatus, { label: string; cls: string }> = {
   belum_aktivasi: {
-    label: 'Belum Aktivasi',
-    cls: 'bg-slate-100 text-slate-700 border border-slate-200',
+    label: 'Belum Membuat PIN',
+    cls: 'bg-amber-50 text-amber-800 border border-amber-200',
   },
   belum_membuat_pin: {
     label: 'Belum Membuat PIN',
@@ -57,18 +74,10 @@ const STATUS_BADGE: Record<TeacherAccountStatus, { label: string; cls: string }>
     cls: 'bg-[#EBF4F0] text-[#0B4F35] border border-[#0B4F35]/20',
   },
   dinonaktifkan: {
-    label: 'Dinonaktifkan',
+    label: 'Nonaktif',
     cls: 'bg-red-50 text-red-700 border border-red-200',
   },
 };
-
-interface IssuedCodeItem {
-  teacherId: number;
-  teacherName: string;
-  teacherCode: string;
-  code: string;
-  expiresAt: string;
-}
 
 export const TeachersView: React.FC<TeachersViewProps> = ({
   classes,
@@ -80,10 +89,39 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   const [teachers, setTeachers] = useState<TeacherDTO[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('active');
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | 'aktif' | 'belum_membuat_pin' | 'dinonaktifkan'
+  >('all');
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Add / Edit Teacher modal (No email/password required!)
+  // Global Teacher PIN Activation Window
+  const [activationOpen, setActivationOpen] = useState(true);
+  const [togglingWindow, setTogglingWindow] = useState(false);
+
+  // Pagination
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+
+  // Bulk selection state
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [selectAllFiltered, setSelectAllFiltered] = useState(false);
+
+  // Bulk Action Modal
+  const [bulkModalOpen, setBulkModalOpen] = useState(false);
+  const [bulkModalMode, setBulkModalMode] = useState<'delete' | 'archive'>('delete');
+  const [bulkModalTitle, setBulkModalTitle] = useState('');
+  const [bulkScopePayload, setBulkScopePayload] = useState<BulkScopePayload | null>(null);
+  const [bulkPreview, setBulkPreview] = useState<BulkDeletePreviewDTO | null>(null);
+  const [bulkLoadingPreview, setBulkLoadingPreview] = useState(false);
+  const [bulkSubmitting, setBulkSubmitting] = useState(false);
+  const [bulkError, setBulkError] = useState('');
+  const [bulkMenuOpen, setBulkMenuOpen] = useState(false);
+
+  // Reset PIN Confirm Modal (replaces any browser confirm dialog)
+  const [resetPinTarget, setResetPinTarget] = useState<TeacherDTO | null>(null);
+  const [resettingPin, setResettingPin] = useState(false);
+
+  // Add / Edit Teacher modal
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<TeacherDTO | null>(null);
   const [saving, setSaving] = useState(false);
@@ -102,41 +140,48 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   const [selectedHomeroomClassId, setSelectedHomeroomClassId] = useState<string>('');
   const [savingAssign, setSavingAssign] = useState(false);
 
-  // Activation codes / Temp PIN modal
-  const [codeModalItems, setCodeModalItems] = useState<IssuedCodeItem[]>([]);
-  const [codeModalTitle, setCodeModalTitle] = useState('');
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  // Temp PIN modal
-  const [tempPinTeacher, setTempPinTeacher] = useState<TeacherDTO | null>(null);
-  const [tempPinInput, setTempPinInput] = useState('');
-  const [tempPinResult, setTempPinResult] = useState<string | null>(null);
-
-  // Excel import modal (teachers or assignments)
-  const [importMode, setImportMode] = useState<'teachers' | 'assignments' | null>(null);
+  // Excel import modal (teachers 3-mode OR assignments)
+  const [importKind, setImportKind] = useState<'teachers' | 'assignments' | null>(null);
+  const [importFile, setImportFile] = useState<File | null>(null);
   const [parsedExcel, setParsedExcel] = useState<ParsedExcelImportResult | null>(null);
   const [colMap, setColMap] = useState<Record<string, string>>({});
-  const [duplicateMode, setDuplicateMode] = useState<'skip' | 'update'>('update');
+  const [teacherImportMode, setTeacherImportMode] = useState<'add' | 'update' | 'replace_active'>(
+    'update'
+  );
+  const [importPreview, setImportPreview] = useState<ImportPreviewDTO | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<{
     imported: number;
     updated?: number;
     skipped?: number;
+    archived?: number;
     failed: number;
     homeroomsSet?: number;
+    backupSnapshotId?: number | null;
     errors: Array<{ row: number; message: string }>;
   } | null>(null);
 
   const showToast = (type: 'success' | 'error', text: string) => {
     setToast({ type, text });
-    setTimeout(() => setToast(null), 4500);
+    setTimeout(() => setToast(null), 5000);
   };
 
   const loadTeachers = async () => {
     setLoading(true);
     try {
-      const data = await apiRequest<TeacherDTO[]>('/teachers');
+      const [data, winRes] = await Promise.all([
+        apiRequest<TeacherDTO[]>('/teachers'),
+        isAdmin
+          ? apiRequest<{ activationOpen: boolean }>('/teachers/activation-window').catch(() => ({
+              activationOpen: true,
+            }))
+          : Promise.resolve({ activationOpen: true }),
+      ]);
       setTeachers(data);
+      setActivationOpen(winRes.activationOpen !== false);
+      setSelectedIds(new Set());
+      setSelectAllFiltered(false);
     } catch (err) {
       showToast('error', err instanceof ApiError ? err.message : 'Gagal memuat data guru.');
     } finally {
@@ -146,6 +191,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
 
   useEffect(() => {
     loadTeachers();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const activeYearClasses = useMemo(() => {
@@ -159,30 +205,264 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     [subjects]
   );
 
+  // Status counters
+  const stats = useMemo(() => {
+    let aktif = 0;
+    let belumPin = 0;
+    let nonaktif = 0;
+    for (const t of teachers) {
+      if (t.accountStatus === 'aktif') aktif++;
+      else if (t.accountStatus === 'dinonaktifkan' || !t.isActive) nonaktif++;
+      else belumPin++;
+    }
+    return { total: teachers.length, aktif, belumPin, nonaktif };
+  }, [teachers]);
+
+  const recentActivations = useMemo(() => {
+    const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000;
+    return teachers
+      .filter((t) => t.activatedAt && new Date(t.activatedAt).getTime() >= cutoff)
+      .sort((a, b) => new Date(b.activatedAt!).getTime() - new Date(a.activatedAt!).getTime())
+      .slice(0, 4);
+  }, [teachers]);
+
   const filteredTeachers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return teachers.filter((t) => {
-      if (statusFilter === 'active' && !t.isActive) return false;
-      if (statusFilter === 'inactive' && t.isActive) return false;
+      const normalizedStatus =
+        t.accountStatus === 'belum_aktivasi' ? 'belum_membuat_pin' : t.accountStatus;
+      if (statusFilter !== 'all' && normalizedStatus !== statusFilter) return false;
       if (!q) return true;
       return (
         t.fullName.toLowerCase().includes(q) ||
         (t.teacherCode || '').toLowerCase().includes(q) ||
+        (t.phone || '').toLowerCase().includes(q) ||
         t.assignments.some((a) => a.subjectName.toLowerCase().includes(q))
       );
     });
   }, [teachers, search, statusFilter]);
 
-  const copyText = async (text: string, key: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedId(key);
-      setTimeout(() => setCopiedId(null), 1800);
-    } catch {
-      showToast('error', 'Gagal menyalin otomatis. Silakan salin manual.');
+  useEffect(() => {
+    setPage(1);
+    setSelectedIds(new Set());
+    setSelectAllFiltered(false);
+  }, [search, statusFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredTeachers.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pageTeachers = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return filteredTeachers.slice(start, start + pageSize);
+  }, [filteredTeachers, safePage, pageSize]);
+
+  const allOnPageSelected =
+    pageTeachers.length > 0 && pageTeachers.every((t) => selectAllFiltered || selectedIds.has(t.id));
+  const effectiveSelectedCount = selectAllFiltered ? filteredTeachers.length : selectedIds.size;
+
+  const toggleSelectRow = (id: number) => {
+    if (selectAllFiltered) {
+      const next = new Set(filteredTeachers.map((t) => t.id));
+      next.delete(id);
+      setSelectAllFiltered(false);
+      setSelectedIds(next);
+      return;
+    }
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectPage = () => {
+    if (allOnPageSelected) {
+      if (selectAllFiltered) {
+        setSelectAllFiltered(false);
+        setSelectedIds(new Set());
+      } else {
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const t of pageTeachers) next.delete(t.id);
+          return next;
+        });
+      }
+    } else {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const t of pageTeachers) next.add(t.id);
+        return next;
+      });
     }
   };
 
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    setSelectAllFiltered(false);
+  };
+
+  // --- GLOBAL & PER-TEACHER PIN ACTIVATION CONTROLS ---
+  const handleToggleActivationWindow = async () => {
+    setTogglingWindow(true);
+    try {
+      const nextOpen = !activationOpen;
+      const res = await apiRequest<{ activationOpen: boolean; message: string }>(
+        '/teachers/activation-window',
+        { method: 'PUT', body: { activationOpen: nextOpen } }
+      );
+      setActivationOpen(res.activationOpen);
+      showToast('success', res.message);
+      onDataMutated();
+    } catch (err) {
+      showToast(
+        'error',
+        err instanceof ApiError ? err.message : 'Gagal mengubah status masa pembuatan PIN.'
+      );
+    } finally {
+      setTogglingWindow(false);
+    }
+  };
+
+  const handleToggleTeacherAllowPin = async (t: TeacherDTO) => {
+    try {
+      const nextAllow = !t.allowPinSetup;
+      const res = await apiRequest<{ allowPinSetup: boolean; message: string }>(
+        `/teachers/${t.id}/allow-pin-setup`,
+        { method: 'POST', body: { allowPinSetup: nextAllow } }
+      );
+      showToast('success', res.message);
+      await loadTeachers();
+    } catch (err) {
+      showToast('error', err instanceof ApiError ? err.message : 'Gagal mengubah izin buat PIN.');
+    }
+  };
+
+  const handleConfirmResetPin = async () => {
+    if (!resetPinTarget) return;
+    setResettingPin(true);
+    try {
+      const res = await apiRequest<{ message: string }>(`/teachers/${resetPinTarget.id}/reset-pin`, {
+        method: 'POST',
+        body: {},
+      });
+      showToast(
+        'success',
+        res.message ||
+          `PIN ${resetPinTarget.fullName} direset dan seluruh perangkat dikeluarkan. Guru dapat langsung membuat PIN baru.`
+      );
+      setResetPinTarget(null);
+      await loadTeachers();
+    } catch (err) {
+      showToast('error', err instanceof ApiError ? err.message : 'Gagal mereset PIN guru.');
+    } finally {
+      setResettingPin(false);
+    }
+  };
+
+  const handleRevokeSessions = async (t: TeacherDTO) => {
+    try {
+      await apiRequest(`/teachers/${t.id}/revoke-sessions`, { method: 'POST' });
+      showToast('success', `Semua sesi perangkat ${t.fullName} berhasil dikeluarkan.`);
+      await loadTeachers();
+    } catch (err) {
+      showToast('error', err instanceof ApiError ? err.message : 'Gagal mengeluarkan sesi perangkat.');
+    }
+  };
+
+  // --- BULK ARCHIVE & DELETE ---
+  const openBulkAction = async (
+    mode: 'delete' | 'archive',
+    title: string,
+    payload: BulkScopePayload
+  ) => {
+    setBulkMenuOpen(false);
+    setBulkModalMode(mode);
+    setBulkModalTitle(title);
+    setBulkScopePayload(payload);
+    setBulkPreview(null);
+    setBulkError('');
+    setBulkLoadingPreview(true);
+    setBulkModalOpen(true);
+    try {
+      const preview = await apiRequest<BulkDeletePreviewDTO>('/teachers/bulk-preview', {
+        method: 'POST',
+        body: payload,
+      });
+      setBulkPreview(preview);
+    } catch (err) {
+      setBulkError(err instanceof ApiError ? err.message : 'Gagal menghitung dampak data guru.');
+    } finally {
+      setBulkLoadingPreview(false);
+    }
+  };
+
+  const buildCurrentSelectionPayload = (): BulkScopePayload => {
+    if (selectAllFiltered) {
+      return {
+        scope: 'filtered',
+        statusFilter,
+        q: search.trim() || undefined,
+      };
+    }
+    return {
+      scope: 'selected',
+      ids: Array.from(selectedIds),
+    };
+  };
+
+  const handleConfirmBulkArchive = async () => {
+    if (!bulkScopePayload) return;
+    setBulkSubmitting(true);
+    setBulkError('');
+    try {
+      const res = await apiRequest<{ message: string }>('/teachers/bulk-archive', {
+        method: 'POST',
+        body: bulkScopePayload,
+      });
+      setBulkModalOpen(false);
+      clearSelection();
+      showToast('success', res.message);
+      await loadTeachers();
+      onDataMutated();
+    } catch (err) {
+      setBulkError(err instanceof ApiError ? err.message : 'Gagal mengarsipkan data guru.');
+    } finally {
+      setBulkSubmitting(false);
+    }
+  };
+
+  const handleConfirmBulkDelete = async ({
+    confirmPhrase,
+    currentPassword,
+  }: {
+    confirmPhrase: string;
+    currentPassword: string;
+  }) => {
+    if (!bulkScopePayload) return;
+    setBulkSubmitting(true);
+    setBulkError('');
+    try {
+      const res = await apiRequest<{ message: string }>('/teachers/bulk-delete', {
+        method: 'POST',
+        body: {
+          ...bulkScopePayload,
+          confirmPhrase,
+          currentPassword,
+        },
+      });
+      setBulkModalOpen(false);
+      clearSelection();
+      showToast('success', res.message);
+      await loadTeachers();
+      onDataMutated();
+    } catch (err) {
+      setBulkError(err instanceof ApiError ? err.message : 'Gagal menghapus data guru.');
+    } finally {
+      setBulkSubmitting(false);
+    }
+  };
+
+  // --- ADD / EDIT TEACHER ---
   const openCreateModal = () => {
     setEditing(null);
     setForm({
@@ -220,31 +500,17 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       if (editing) {
         await apiRequest(`/teachers/${editing.id}`, {
           method: 'PUT',
-          body: {
-            fullName: form.fullName,
-            title: form.title,
-            teacherCode: form.teacherCode,
-            gender: form.gender,
-            phone: form.phone,
-            isActive: form.isActive,
-          },
+          body: form,
         });
         showToast('success', 'Data guru berhasil diperbarui.');
       } else {
         await apiRequest('/teachers', {
           method: 'POST',
-          body: {
-            fullName: form.fullName,
-            title: form.title,
-            teacherCode: form.teacherCode,
-            gender: form.gender,
-            phone: form.phone,
-            isActive: form.isActive,
-          },
+          body: form,
         });
         showToast(
           'success',
-          'Guru baru ditambahkan. Buat Kode Aktivasi agar guru dapat membuat PIN sendiri.'
+          'Guru baru ditambahkan. Guru dapat langsung memilih namanya di halaman login dan membuat PIN 6 digit sendiri.'
         );
       }
       setFormOpen(false);
@@ -254,104 +520,6 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
       showToast('error', err instanceof ApiError ? err.message : 'Gagal menyimpan data guru.');
     } finally {
       setSaving(false);
-    }
-  };
-
-  // --- ACTIVATION CODES, RESET PIN, TEMP PIN, REVOKE SESSIONS ---
-  const handleGenerateSingleCode = async (t: TeacherDTO) => {
-    try {
-      const res = await apiRequest<{ code: string; expiresAt: string }>(
-        `/teachers/${t.id}/activation-code`,
-        { method: 'POST', body: { expiresInHours: 168 } }
-      );
-      setCodeModalTitle(`Kode Aktivasi — ${t.fullName}`);
-      setCodeModalItems([
-        {
-          teacherId: t.id,
-          teacherName: t.fullName,
-          teacherCode: t.teacherCode || '-',
-          code: res.code,
-          expiresAt: res.expiresAt,
-        },
-      ]);
-      await loadTeachers();
-    } catch (err) {
-      showToast('error', err instanceof ApiError ? err.message : 'Gagal membuat kode aktivasi.');
-    }
-  };
-
-  const handleGenerateBulkCodes = async () => {
-    try {
-      const res = await apiRequest<{ count: number; items: IssuedCodeItem[] }>(
-        '/teachers/activation-codes/bulk',
-        { method: 'POST', body: { onlyWithoutPin: true, expiresInHours: 168 } }
-      );
-      if (res.count === 0) {
-        showToast('success', 'Semua guru aktif sudah memiliki PIN pribadi.');
-        return;
-      }
-      setCodeModalTitle(`Kode Aktivasi Massal (${res.count} Guru)`);
-      setCodeModalItems(res.items);
-      await loadTeachers();
-    } catch (err) {
-      showToast('error', err instanceof ApiError ? err.message : 'Gagal membuat kode aktivasi massal.');
-    }
-  };
-
-  const handleResetPin = async (t: TeacherDTO) => {
-    try {
-      const res = await apiRequest<{ code?: string; expiresAt?: string }>(
-        `/teachers/${t.id}/reset-pin`,
-        { method: 'POST', body: { generateActivationCode: true } }
-      );
-      showToast(
-        'success',
-        `PIN ${t.fullName} telah direset dan semua sesi perangkat dikeluarkan.`
-      );
-      if (res.code) {
-        setCodeModalTitle(`Reset PIN & Kode Aktivasi Baru — ${t.fullName}`);
-        setCodeModalItems([
-          {
-            teacherId: t.id,
-            teacherName: t.fullName,
-            teacherCode: t.teacherCode || '-',
-            code: res.code,
-            expiresAt: res.expiresAt || '',
-          },
-        ]);
-      }
-      await loadTeachers();
-    } catch (err) {
-      showToast('error', err instanceof ApiError ? err.message : 'Gagal mereset PIN guru.');
-    }
-  };
-
-  const handleSetTempPin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!tempPinTeacher) return;
-    try {
-      const res = await apiRequest<{ tempPin: string }>(
-        `/teachers/${tempPinTeacher.id}/temp-pin`,
-        { method: 'POST', body: { tempPin: tempPinInput.trim() || undefined } }
-      );
-      setTempPinResult(res.tempPin);
-      showToast(
-        'success',
-        `PIN Sementara untuk ${tempPinTeacher.fullName} aktif. Guru wajib menggantinya saat login.`
-      );
-      await loadTeachers();
-    } catch (err) {
-      showToast('error', err instanceof ApiError ? err.message : 'Gagal membuat PIN sementara.');
-    }
-  };
-
-  const handleRevokeSessions = async (t: TeacherDTO) => {
-    try {
-      await apiRequest(`/teachers/${t.id}/revoke-sessions`, { method: 'POST' });
-      showToast('success', `Semua sesi perangkat ${t.fullName} berhasil dikeluarkan.`);
-      await loadTeachers();
-    } catch (err) {
-      showToast('error', err instanceof ApiError ? err.message : 'Gagal mengeluarkan sesi perangkat.');
     }
   };
 
@@ -415,54 +583,91 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     }
   };
 
-  // --- EXCEL IMPORT (TEACHERS OR ASSIGNMENTS) ---
-  const handleExcelPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !importMode) return;
+  // --- EXCEL IMPORT (TEACHERS 3-MODE OR ASSIGNMENTS) ---
+  const buildMappedTeacherRows = (parsed: ParsedExcelImportResult, map: Record<string, string>) =>
+    parsed.rows.map((r, idx) => ({
+      rowNumber: idx + 2,
+      fullName: map.fullName ? r[map.fullName] : '',
+      teacherCode: map.teacherCode ? r[map.teacherCode] : '',
+      gender: map.gender ? r[map.gender] : 'L',
+      phone: map.phone ? r[map.phone] : '',
+      isActive: map.isActive ? r[map.isActive] : 'Aktif',
+      title: map.title ? r[map.title] : '',
+    }));
+
+  const handleFileFromDropzone = async (file: File) => {
+    if (!importKind) return;
     try {
-      const parsed = await parseExcelForImport(file, importMode);
+      setImportFile(file);
+      const parsed = await parseExcelForImport(file, importKind);
       setParsedExcel(parsed);
       setColMap(parsed.suggestedMapping);
       setImportResult(null);
     } catch (err) {
       setParsedExcel(null);
+      setImportPreview(null);
       setImportResult(null);
-      showToast(
-        'error',
-        err instanceof Error ? err.message : 'File Excel tidak dapat dibaca.'
-      );
-    } finally {
-      e.target.value = '';
+      showToast('error', err instanceof Error ? err.message : 'File Excel tidak dapat dibaca.');
     }
   };
 
+  useEffect(() => {
+    if (
+      importKind !== 'teachers' ||
+      !parsedExcel ||
+      parsedExcel.rows.length === 0 ||
+      !colMap.fullName
+    ) {
+      setImportPreview(null);
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoading(true);
+    const timer = setTimeout(async () => {
+      try {
+        const rows = buildMappedTeacherRows(parsedExcel, colMap);
+        const res = await apiRequest<ImportPreviewDTO>('/teachers/import/preview', {
+          method: 'POST',
+          body: { rows, mode: teacherImportMode },
+        });
+        if (!cancelled) setImportPreview(res);
+      } catch {
+        if (!cancelled) setImportPreview(null);
+      } finally {
+        if (!cancelled) setPreviewLoading(false);
+      }
+    }, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [importKind, parsedExcel, colMap, teacherImportMode]);
+
   const handleRunImport = async () => {
-    if (!parsedExcel || parsedExcel.rows.length === 0 || !importMode) return;
+    if (!parsedExcel || parsedExcel.rows.length === 0 || !importKind) return;
     setImporting(true);
     try {
-      if (importMode === 'teachers') {
-        const rows = parsedExcel.rows.map((r) => ({
-          fullName: colMap.fullName ? r[colMap.fullName] : '',
-          teacherCode: colMap.teacherCode ? r[colMap.teacherCode] : '',
-          gender: colMap.gender ? r[colMap.gender] : 'L',
-          phone: colMap.phone ? r[colMap.phone] : '',
-          isActive: colMap.isActive ? r[colMap.isActive] : 'Aktif',
-          title: colMap.title ? r[colMap.title] : '',
-        }));
+      if (importKind === 'teachers') {
+        const rows = buildMappedTeacherRows(parsedExcel, colMap);
         const res = await apiRequest<{
           imported: number;
           updated: number;
           skipped: number;
+          archived: number;
           failed: number;
+          backupSnapshotId?: number | null;
           errors: Array<{ row: number; message: string }>;
-        }>('/teachers/import', {
+        }>('/teachers/import/execute', {
           method: 'POST',
-          body: { rows, duplicateMode },
+          body: { rows, mode: teacherImportMode },
         });
         setImportResult(res);
         showToast(
           'success',
-          `Impor Guru selesai: ${res.imported} baru, ${res.updated} diperbarui (PIN guru lama tetap aman).`
+          `Impor Guru selesai: ${res.imported} baru, ${res.updated} diperbarui${
+            res.archived ? `, ${res.archived} diarsipkan` : ''
+          } (PIN guru lama & akun Admin tetap aman).`
         );
       } else {
         const rows = parsedExcel.rows.map((r) => ({
@@ -498,16 +703,130 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4 sm:space-y-5">
       {toast && (
         <div
-          className={`px-4 py-3 rounded-xl border text-sm font-medium ${
+          className={`px-4 py-3 rounded-xl border text-xs sm:text-sm font-medium ${
             toast.type === 'success'
               ? 'bg-[#EBF4F0] border-[#0B4F35]/30 text-[#0B4F35]'
               : 'bg-red-50 border-red-200 text-red-700'
           }`}
         >
           {toast.text}
+        </div>
+      )}
+
+      {/* Admin Control Panel: Masa Pembuatan PIN Guru (Direct 6-Digit PIN, No WA Codes!) */}
+      {isAdmin && (
+        <div
+          className={`rounded-2xl border p-4 sm:p-5 space-y-3 ${
+            activationOpen
+              ? 'bg-[#F3FAF6] border-[#0B4F35]/30'
+              : 'bg-amber-50/70 border-amber-300'
+          }`}
+        >
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  activationOpen
+                    ? 'bg-[#0B4F35] text-white'
+                    : 'bg-amber-700 text-white'
+                }`}
+              >
+                {activationOpen ? <LockOpen className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-[#111815]">
+                  Masa Pembuatan PIN Guru:{' '}
+                  <span className={activationOpen ? 'text-[#0B4F35]' : 'text-amber-800'}>
+                    {activationOpen ? 'SEDANG DIBUKA' : 'DITUTUP'}
+                  </span>
+                </h3>
+                <p className="text-xs text-[#55665F] mt-0.5">
+                  {activationOpen
+                    ? 'Guru yang belum memiliki PIN dapat langsung memilih nama di halaman login dan membuat PIN 6 angka sendiri tanpa kode aktivasi.'
+                    : 'Pembuatan PIN massal sedang ditutup. Guru yang sudah punya PIN tetap bisa masuk, atau buka izin khusus per guru di tabel.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={togglingWindow}
+              onClick={handleToggleActivationWindow}
+              className={`h-10 px-4 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 shrink-0 transition-colors disabled:opacity-50 ${
+                activationOpen
+                  ? 'bg-amber-700 hover:bg-amber-800 text-white'
+                  : 'bg-[#0B4F35] hover:bg-[#073825] text-white'
+              }`}
+            >
+              {activationOpen ? (
+                <>
+                  <Lock className="w-4 h-4" />
+                  {togglingWindow ? 'Menyimpan...' : 'Tutup Masa Pembuatan PIN'}
+                </>
+              ) : (
+                <>
+                  <LockOpen className="w-4 h-4" />
+                  {togglingWindow ? 'Menyimpan...' : 'Buka Masa Pembuatan PIN'}
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('aktif')}
+              className={`p-2.5 rounded-xl border text-left transition-colors ${
+                statusFilter === 'aktif'
+                  ? 'bg-white border-[#0B4F35] ring-1 ring-[#0B4F35]'
+                  : 'bg-white/80 border-[#E2E8E5] hover:bg-white'
+              }`}
+            >
+              <p className="text-[11px] text-[#55665F]">Sudah Punya PIN</p>
+              <p className="text-lg font-bold text-[#0B4F35]">{stats.aktif}</p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('belum_membuat_pin')}
+              className={`p-2.5 rounded-xl border text-left transition-colors ${
+                statusFilter === 'belum_membuat_pin'
+                  ? 'bg-white border-amber-600 ring-1 ring-amber-600'
+                  : 'bg-white/80 border-[#E2E8E5] hover:bg-white'
+              }`}
+            >
+              <p className="text-[11px] text-amber-800">Belum Membuat PIN</p>
+              <p className="text-lg font-bold text-amber-900">{stats.belumPin}</p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('dinonaktifkan')}
+              className={`p-2.5 rounded-xl border text-left transition-colors ${
+                statusFilter === 'dinonaktifkan'
+                  ? 'bg-white border-red-500 ring-1 ring-red-500'
+                  : 'bg-white/80 border-[#E2E8E5] hover:bg-white'
+              }`}
+            >
+              <p className="text-[11px] text-[#55665F]">Nonaktif / Arsip</p>
+              <p className="text-lg font-bold text-[#111815]">{stats.nonaktif}</p>
+            </button>
+          </div>
+
+          {recentActivations.length > 0 && (
+            <div className="pt-2 border-t border-[#0B4F35]/15 flex flex-wrap items-center gap-2 text-[11px] text-[#0B4F35]">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="font-bold">Aktivasi PIN terbaru:</span>
+              {recentActivations.map((r) => (
+                <span
+                  key={r.id}
+                  className="px-2 py-0.5 rounded-md bg-white border border-[#0B4F35]/20 text-[#111815]"
+                >
+                  {r.fullName} ({new Date(r.activatedAt!).toLocaleDateString('id-ID')})
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -519,7 +838,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
               Data Ustadz & Ustadzah
             </h2>
             <p className="text-xs text-[#55665F] mt-0.5">
-              Guru tidak perlu email atau password dari Admin. Buat Kode Aktivasi agar guru membuat PIN sendiri.
+              Guru cukup memilih nama dan membuat PIN 6 angka sendiri tanpa email. Mendukung impor 3 mode & hapus massal aman.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -535,18 +854,13 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handleGenerateBulkCodes}
-                  className="h-10 px-3.5 rounded-xl bg-[#FBF6E8] border border-[#B88B22]/40 text-[#7D5B0B] text-xs font-semibold hover:bg-[#F5EBD0] flex items-center gap-1.5"
-                >
-                  <KeyRound className="w-4 h-4" />
-                  Kode Aktivasi Massal
-                </button>
-                <button
-                  type="button"
                   onClick={() => {
+                    setImportFile(null);
                     setParsedExcel(null);
+                    setImportPreview(null);
                     setImportResult(null);
-                    setImportMode('teachers');
+                    setTeacherImportMode('update');
+                    setImportKind('teachers');
                   }}
                   className="h-10 px-3.5 rounded-xl border border-[#0B4F35] text-[#0B4F35] text-xs font-semibold hover:bg-[#EBF4F0] flex items-center gap-1.5"
                 >
@@ -556,15 +870,58 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    setImportFile(null);
                     setParsedExcel(null);
+                    setImportPreview(null);
                     setImportResult(null);
-                    setImportMode('assignments');
+                    setImportKind('assignments');
                   }}
                   className="h-10 px-3.5 rounded-xl border border-[#CBD5D0] text-[#111815] text-xs font-semibold hover:bg-[#F6F8F7] flex items-center gap-1.5"
                 >
                   <Upload className="w-4 h-4 text-[#0B4F35]" />
                   Impor Penugasan
                 </button>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setBulkMenuOpen((v) => !v)}
+                    className="h-10 px-3.5 rounded-xl border border-red-200 bg-red-50/70 text-red-700 text-xs font-semibold hover:bg-red-100 flex items-center gap-1.5"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    Hapus Semua...
+                  </button>
+                  {bulkMenuOpen && (
+                    <div className="absolute right-0 mt-1.5 w-64 bg-white border border-[#E2E8E5] rounded-xl shadow-lg py-1.5 z-30 text-xs">
+                      <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-[#55665F] border-b border-[#EEF2F0]">
+                        Hapus Massal Guru (Admin Aman)
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openBulkAction('delete', 'Hapus Semua Guru di Filter Saat Ini', {
+                            scope: 'filtered',
+                            statusFilter,
+                            q: search.trim() || undefined,
+                          })
+                        }
+                        className="w-full text-left px-3 py-2 hover:bg-red-50 text-[#111815] font-medium"
+                      >
+                        Hapus Hasil Filter Saat Ini ({filteredTeachers.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openBulkAction('delete', 'Hapus Seluruh Data Guru (Kecuali Admin)', {
+                            scope: 'all',
+                          })
+                        }
+                        className="w-full text-left px-3 py-2 hover:bg-red-50 text-red-700 font-bold"
+                      >
+                        Hapus Seluruh Guru ({teachers.length})
+                      </button>
+                    </div>
+                  )}
+                </div>
               </>
             )}
           </div>
@@ -606,30 +963,98 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Cari nama guru atau kode..."
+                placeholder="Cari nama guru, kode, atau mapel..."
                 className="w-full h-9 pl-9 pr-3 rounded-lg border border-[#CBD5D0] bg-[#FAFBF9] text-xs focus:outline-none focus:border-[#0B4F35]"
               />
             </div>
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
+              onChange={(e) =>
+                setStatusFilter(
+                  e.target.value as 'all' | 'aktif' | 'belum_membuat_pin' | 'dinonaktifkan'
+                )
+              }
               className="h-9 px-2.5 rounded-lg border border-[#CBD5D0] bg-white text-xs"
             >
-              <option value="active">Aktif</option>
-              <option value="inactive">Nonaktif</option>
-              <option value="all">Semua</option>
+              <option value="all">Semua Status ({stats.total})</option>
+              <option value="aktif">Aktif / Punya PIN ({stats.aktif})</option>
+              <option value="belum_membuat_pin">Belum Membuat PIN ({stats.belumPin})</option>
+              <option value="dinonaktifkan">Nonaktif / Arsip ({stats.nonaktif})</option>
             </select>
           </div>
         </div>
       </div>
 
+      {/* Bulk Selection Action Bar */}
+      {isAdmin && effectiveSelectedCount > 0 && (
+        <div className="bg-[#0B4F35] text-white rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+          <div className="space-y-1">
+            <p className="text-xs sm:text-sm font-bold">
+              {selectAllFiltered
+                ? `Seluruh ${filteredTeachers.length} guru sesuai filter terpilih`
+                : `${effectiveSelectedCount} guru terpilih`}
+            </p>
+            {!selectAllFiltered &&
+              allOnPageSelected &&
+              filteredTeachers.length > pageTeachers.length && (
+                <button
+                  type="button"
+                  onClick={() => setSelectAllFiltered(true)}
+                  className="text-xs underline text-emerald-100 hover:text-white font-semibold"
+                >
+                  Pilih seluruh {filteredTeachers.length} guru sesuai filter (bukan hanya halaman ini)
+                </button>
+              )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                openBulkAction(
+                  'archive',
+                  `Arsipkan ${effectiveSelectedCount} Guru Terpilih`,
+                  buildCurrentSelectionPayload()
+                )
+              }
+              className="h-9 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              Arsipkan Terpilih
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                openBulkAction(
+                  'delete',
+                  `Hapus ${effectiveSelectedCount} Guru Terpilih`,
+                  buildCurrentSelectionPayload()
+                )
+              }
+              className="h-9 px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Hapus Terpilih
+            </button>
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="h-9 px-3 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold"
+            >
+              Batal
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Teachers Table */}
       <div className="bg-white border border-[#E2E8E5] rounded-2xl overflow-hidden">
         {loading ? (
           <div className="p-8 text-center text-sm text-[#55665F]">Memuat data guru...</div>
-        ) : filteredTeachers.length === 0 ? (
+        ) : pageTeachers.length === 0 ? (
           <div className="p-10 text-center space-y-2">
-            <p className="text-sm font-semibold text-[#111815]">Belum ada data guru.</p>
+            <p className="text-sm font-semibold text-[#111815]">
+              Tidak ada data guru pada filter ini.
+            </p>
             <p className="text-xs text-[#55665F]">
               Unduh Template Guru (.xlsx) lalu impor melalui tombol Impor Guru di atas.
             </p>
@@ -639,19 +1064,45 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-[#E2E8E5] bg-[#F7FAF8] text-xs font-semibold text-[#55665F]">
+                  {isAdmin && (
+                    <th className="py-3.5 pl-4 pr-2 w-10">
+                      <input
+                        type="checkbox"
+                        aria-label="Pilih semua guru di halaman ini"
+                        checked={allOnPageSelected}
+                        onChange={toggleSelectPage}
+                        className="w-4 h-4 accent-[#0B4F35] cursor-pointer"
+                      />
+                    </th>
+                  )}
                   <th className="py-3.5 px-4">Nama Guru & Kode</th>
-                  <th className="py-3.5 px-4">Status Akun & PIN</th>
+                  <th className="py-3.5 px-4">Status PIN & Login</th>
                   <th className="py-3.5 px-4">Wali Kelas</th>
                   <th className="py-3.5 px-4">Mapel Diampu</th>
                   <th className="py-3.5 px-4 text-right">Kelola Akses & Penugasan</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#EEF2F0] text-sm">
-                {filteredTeachers.map((t) => {
+                {pageTeachers.map((t) => {
                   const uniqueSubjs = Array.from(new Set(t.assignments.map((a) => a.subjectName)));
-                  const badge = STATUS_BADGE[t.accountStatus || 'belum_aktivasi'];
+                  const badge = STATUS_BADGE[t.accountStatus || 'belum_membuat_pin'];
+                  const isChecked = selectAllFiltered || selectedIds.has(t.id);
                   return (
-                    <tr key={t.id} className="hover:bg-[#FAFBF9]">
+                    <tr
+                      key={t.id}
+                      className={`hover:bg-[#FAFBF9] ${isChecked ? 'bg-[#F3FAF6]' : ''}`}
+                    >
+                      {isAdmin && (
+                        <td className="py-3.5 pl-4 pr-2 align-top">
+                          <input
+                            type="checkbox"
+                            aria-label={`Pilih ${t.fullName}`}
+                            checked={isChecked}
+                            onChange={() => toggleSelectRow(t.id)}
+                            className="w-4 h-4 accent-[#0B4F35] cursor-pointer mt-0.5"
+                          />
+                        </td>
+                      )}
                       <td className="py-3.5 px-4 align-top">
                         <p className="font-semibold text-[#111815]">
                           {t.fullName}
@@ -663,22 +1114,27 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                         </p>
                       </td>
                       <td className="py-3.5 px-4 align-top space-y-1">
-                        <span
-                          className={`inline-block text-[11px] font-semibold px-2.5 py-0.5 rounded-md ${badge.cls}`}
-                        >
-                          {badge.label}
-                        </span>
-                        {t.mustChangePin && (
-                          <p className="text-[11px] text-amber-800 font-medium">
-                            Wajib ganti PIN sementara
-                          </p>
-                        )}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-block text-[11px] font-semibold px-2.5 py-0.5 rounded-md ${badge.cls}`}
+                          >
+                            {badge.label}
+                          </span>
+                          {!t.hasPin && t.isActive && !activationOpen && t.allowPinSetup && (
+                            <span className="inline-block text-[10px] font-semibold px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200">
+                              Izin PIN Khusus Aktif
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[11px] text-[#55665F]">
-                          {t.activeSessionCount > 0
-                            ? `${t.activeSessionCount} perangkat aktif`
-                            : 'Belum ada perangkat aktif'}
+                          {t.activatedAt
+                            ? `Aktif ${new Date(t.activatedAt).toLocaleDateString('id-ID')}`
+                            : 'Belum aktivasi PIN'}
                           {t.lastLoginAt
                             ? ` · Login ${new Date(t.lastLoginAt).toLocaleDateString('id-ID')}`
+                            : ''}
+                          {t.activeSessionCount > 0
+                            ? ` · ${t.activeSessionCount} perangkat`
                             : ''}
                         </p>
                       </td>
@@ -711,42 +1167,39 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                           <div className="inline-flex flex-wrap justify-end gap-1.5">
                             <button
                               type="button"
-                              onClick={() => handleGenerateSingleCode(t)}
-                              title="Buat Kode Aktivasi Sekali Pakai"
-                              className="h-8 px-2.5 rounded-lg bg-[#FBF6E8] border border-[#B88B22]/40 text-[#7D5B0B] text-xs font-semibold hover:bg-[#F5EBD0] inline-flex items-center gap-1"
-                            >
-                              <KeyRound className="w-3.5 h-3.5" />
-                              Aktivasi
-                            </button>
-                            <button
-                              type="button"
                               onClick={() => openAssignmentModal(t)}
                               className="h-8 px-2.5 rounded-lg border border-[#0B4F35]/30 bg-[#EBF4F0] text-[#0B4F35] text-xs font-semibold hover:bg-[#DCECE5] inline-flex items-center gap-1"
                             >
                               <BookOpenCheck className="w-3.5 h-3.5" />
                               Tugas
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setTempPinTeacher(t);
-                                setTempPinInput('');
-                                setTempPinResult(null);
-                              }}
-                              title="Buat PIN Sementara (wajib diganti guru)"
-                              className="h-8 px-2.5 rounded-lg border border-[#CBD5D0] bg-white text-[#111815] text-xs font-semibold hover:bg-[#F6F8F7] inline-flex items-center gap-1"
-                            >
-                              <ShieldAlert className="w-3.5 h-3.5 text-[#55665F]" />
-                              PIN Sem.
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleResetPin(t)}
-                              title="Reset PIN & Keluarkan Semua Perangkat"
-                              className="h-8 px-2 rounded-lg border border-[#CBD5D0] bg-white text-[#55665F] hover:text-red-700 hover:border-red-200 inline-flex items-center"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                            </button>
+                            {t.hasPin ? (
+                              <button
+                                type="button"
+                                onClick={() => setResetPinTarget(t)}
+                                title="Reset PIN agar guru dapat membuat PIN baru sendiri"
+                                className="h-8 px-2.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-xs font-semibold hover:bg-amber-100 inline-flex items-center gap-1"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                Reset PIN
+                              </button>
+                            ) : (
+                              t.isActive && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleTeacherAllowPin(t)}
+                                  title="Buka atau tutup izin pembuatan PIN khusus guru ini"
+                                  className={`h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 ${
+                                    t.allowPinSetup
+                                      ? 'border-[#0B4F35]/30 bg-white text-[#0B4F35] hover:bg-[#EBF4F0]'
+                                      : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                  }`}
+                                >
+                                  <KeyRound className="w-3.5 h-3.5" />
+                                  {t.allowPinSetup ? 'Izin PIN: Ya' : 'Buka Izin PIN'}
+                                </button>
+                              )
+                            )}
                             {t.activeSessionCount > 0 && (
                               <button
                                 type="button"
@@ -765,6 +1218,19 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                             >
                               <Edit2 className="w-3.5 h-3.5" />
                             </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openBulkAction('delete', `Hapus Guru: ${t.fullName}`, {
+                                  scope: 'selected',
+                                  ids: [t.id],
+                                })
+                              }
+                              title="Hapus / Arsipkan Guru"
+                              className="h-8 px-2 rounded-lg border border-red-200 bg-white text-red-600 hover:bg-red-50 inline-flex items-center"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         )}
                       </td>
@@ -775,9 +1241,124 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
             </table>
           </div>
         )}
+
+        {/* Pagination Bar */}
+        {filteredTeachers.length > 0 && (
+          <div className="px-4 py-3 border-t border-[#E2E8E5] bg-[#FAFBF9] flex flex-wrap items-center justify-between gap-3 text-xs text-[#55665F]">
+            <div className="flex items-center gap-2">
+              <span>
+                Menampilkan{' '}
+                <strong className="text-[#111815]">
+                  {(safePage - 1) * pageSize + 1}–
+                  {Math.min(safePage * pageSize, filteredTeachers.length)}
+                </strong>{' '}
+                dari <strong className="text-[#111815]">{filteredTeachers.length}</strong> guru
+              </span>
+              <select
+                value={pageSize}
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setPage(1);
+                }}
+                className="h-8 px-2 rounded-lg border border-[#CBD5D0] bg-white text-xs text-[#111815]"
+              >
+                <option value={25}>25 / hal</option>
+                <option value={50}>50 / hal</option>
+                <option value={100}>100 / hal</option>
+              </select>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="h-8 px-2.5 rounded-lg border border-[#CBD5D0] bg-white text-[#111815] disabled:opacity-40 inline-flex items-center gap-1"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                Sebelumnya
+              </button>
+              <span className="px-2 font-mono-num font-semibold text-[#111815]">
+                {safePage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="h-8 px-2.5 rounded-lg border border-[#CBD5D0] bg-white text-[#111815] disabled:opacity-40 inline-flex items-center gap-1"
+              >
+                Berikutnya
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Modal: Add/Edit Teacher (Simplified — no email/password needed!) */}
+      {/* Bulk Action Safety Modal */}
+      <BulkActionModal
+        open={bulkModalOpen}
+        mode={bulkModalMode}
+        title={bulkModalTitle}
+        preview={bulkPreview}
+        loadingPreview={bulkLoadingPreview}
+        submitting={bulkSubmitting}
+        error={bulkError}
+        onClose={() => setBulkModalOpen(false)}
+        onConfirmArchive={handleConfirmBulkArchive}
+        onConfirmDelete={handleConfirmBulkDelete}
+      />
+
+      {/* Reset PIN Confirmation Modal */}
+      {resetPinTarget && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8E5] rounded-2xl w-full max-w-md overflow-hidden shadow-xl">
+            <div className="px-5 py-4 border-b border-amber-200 bg-amber-50 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-amber-950">
+                Reset PIN Guru: {resetPinTarget.fullName}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setResetPinTarget(null)}
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-amber-900"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-[#37413D]">
+              <p>Tindakan ini akan langsung melakukan hal berikut:</p>
+              <ul className="list-disc pl-4 space-y-1">
+                <li>Menghapus PIN lama guru ini secara aman.</li>
+                <li>Mengeluarkan seluruh sesi perangkat yang sedang masuk.</li>
+                <li>
+                  Membuka kembali pembuatan PIN 6 digit langsung saat guru memilih namanya di
+                  halaman login (tanpa perlu kode aktivasi WhatsApp).
+                </li>
+              </ul>
+              <div className="pt-3 flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={resettingPin}
+                  onClick={() => setResetPinTarget(null)}
+                  className="h-10 px-4 rounded-xl border border-[#CBD5D0] text-xs font-semibold"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={resettingPin}
+                  onClick={handleConfirmResetPin}
+                  className="h-10 px-4 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  {resettingPin ? 'Mereset PIN...' : 'Ya, Reset PIN Sekarang'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Add/Edit Teacher */}
       {formOpen && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="bg-white border border-[#E2E8E5] rounded-2xl w-full max-w-lg">
@@ -867,7 +1448,9 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   onChange={(e) => setForm({ ...form, isActive: e.target.checked })}
                   className="w-4 h-4 accent-[#0B4F35]"
                 />
-                <span className="text-sm text-[#111815]">Status guru aktif (dapat masuk & mengisi nilai)</span>
+                <span className="text-sm text-[#111815]">
+                  Status guru aktif (dapat masuk & mengisi nilai)
+                </span>
               </label>
 
               <div className="pt-3 border-t border-[#EEF2F0] flex justify-end gap-2">
@@ -887,164 +1470,6 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Activation Codes Display (Copy for WhatsApp) */}
-      {codeModalItems.length > 0 && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8E5] rounded-2xl w-full max-w-xl max-h-[85vh] flex flex-col">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E2E8E5]">
-              <div>
-                <h3 className="text-base font-bold font-display text-[#111815]">{codeModalTitle}</h3>
-                <p className="text-xs text-[#55665F]">
-                  Kode hanya tampil sekali ini saja dan berlaku 7 hari. Bagikan ke guru lewat WhatsApp.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setCodeModalItems([])}
-                className="w-9 h-9 rounded-lg flex items-center justify-center text-[#55665F]"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto space-y-2.5 flex-1">
-              {codeModalItems.map((item) => {
-                const waText = `Assalamu'alaikum ${item.teacherName}.\nSilakan buka aplikasi E-RAPOR PQPS, pilih "Masuk sebagai Guru", pilih nama Anda, lalu masukkan Kode Aktivasi: ${item.code} untuk membuat PIN pribadi Anda.`;
-                return (
-                  <div
-                    key={item.teacherId}
-                    className="p-3.5 rounded-xl bg-[#FAFBF9] border border-[#E2E8E5] flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-bold text-[#111815] truncate">{item.teacherName}</p>
-                      <p className="text-base font-mono-num font-bold text-[#0B4F35] tracking-wider mt-0.5">
-                        {item.code}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => copyText(waText, `wa-${item.teacherId}`)}
-                      className="h-9 px-3 rounded-lg bg-[#0B4F35] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
-                    >
-                      {copiedId === `wa-${item.teacherId}` ? (
-                        <>
-                          <Check className="w-3.5 h-3.5" /> Tersalin
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" /> Salin Pesan WA
-                        </>
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="px-6 py-4 border-t border-[#E2E8E5] flex items-center justify-between gap-2">
-              {codeModalItems.length > 1 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const all = codeModalItems
-                      .map((it) => `${it.teacherName} (${it.teacherCode}): ${it.code}`)
-                      .join('\n');
-                    copyText(all, 'all-codes');
-                  }}
-                  className="h-10 px-4 rounded-xl border border-[#0B4F35] text-[#0B4F35] text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  {copiedId === 'all-codes' ? 'Semua Tersalin!' : 'Salin Semua Daftar'}
-                </button>
-              ) : (
-                <span />
-              )}
-              <button
-                type="button"
-                onClick={() => setCodeModalItems([])}
-                className="h-10 px-5 rounded-xl bg-[#0B4F35] text-white text-xs font-semibold"
-              >
-                Selesai
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Temporary PIN */}
-      {tempPinTeacher && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8E5] rounded-2xl w-full max-w-sm">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E2E8E5]">
-              <h3 className="text-base font-bold font-display text-[#111815]">
-                PIN Sementara — {tempPinTeacher.fullName}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setTempPinTeacher(null)}
-                className="w-9 h-9 rounded-lg flex items-center justify-center text-[#55665F]"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="p-6 space-y-4">
-              {tempPinResult ? (
-                <div className="space-y-3 text-center">
-                  <p className="text-xs text-[#55665F]">
-                    Berikan PIN Sementara berikut kepada guru. Saat masuk pertama kali, aplikasi akan
-                    mewajibkan guru menggantinya dengan PIN pribadi:
-                  </p>
-                  <div className="p-4 rounded-xl bg-[#EBF4F0] font-mono-num text-2xl font-bold text-[#0B4F35] tracking-widest">
-                    {tempPinResult}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      copyText(
-                        `Assalamu'alaikum ${tempPinTeacher.fullName}. PIN Sementara E-RAPOR PQPS Anda adalah: ${tempPinResult}. Setelah masuk, silakan langsung ganti dengan PIN pribadi Anda.`,
-                        'temp-pin'
-                      )
-                    }
-                    className="w-full h-10 rounded-xl bg-[#0B4F35] text-white text-xs font-semibold"
-                  >
-                    {copiedId === 'temp-pin' ? 'Pesan Tersalin!' : 'Salin Pesan WhatsApp'}
-                  </button>
-                </div>
-              ) : (
-                <form onSubmit={handleSetTempPin} className="space-y-3.5">
-                  <p className="text-xs text-[#55665F]">
-                    Kosongkan kolom untuk membuat 6 digit acak otomatis, atau isi PIN sementara minimal
-                    6 karakter.
-                  </p>
-                  <input
-                    type="text"
-                    placeholder="Kosongkan = 6 angka acak otomatis"
-                    value={tempPinInput}
-                    onChange={(e) => setTempPinInput(e.target.value)}
-                    className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5D0] text-sm font-mono-num"
-                  />
-                  <div className="flex justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setTempPinTeacher(null)}
-                      className="h-10 px-4 rounded-xl border border-[#CBD5D0] text-xs font-semibold"
-                    >
-                      Batal
-                    </button>
-                    <button
-                      type="submit"
-                      className="h-10 px-4 rounded-xl bg-[#0B4F35] text-white text-xs font-semibold"
-                    >
-                      Buat PIN Sementara
-                    </button>
-                  </div>
-                </form>
-              )}
-            </div>
           </div>
         </div>
       )}
@@ -1169,79 +1594,162 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
         </div>
       )}
 
-      {/* Excel Import Modal (Teachers or Assignments) */}
-      {importMode && (
+      {/* Excel Import Modal (Teachers 3-Mode OR Assignments) */}
+      {importKind && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8E5] rounded-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto">
+          <div className="bg-white border border-[#E2E8E5] rounded-2xl w-full max-w-2xl max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between px-6 py-4 border-b border-[#E2E8E5]">
-              <h3 className="text-base font-bold font-display text-[#111815]">
-                {importMode === 'teachers'
-                  ? 'Impor Data Guru dari Excel'
-                  : 'Impor Penugasan Guru & Wali Kelas dari Excel'}
-              </h3>
+              <div>
+                <h3 className="text-base font-bold font-display text-[#111815]">
+                  {importKind === 'teachers'
+                    ? 'Impor Data Guru dari Excel (3 Mode Aman)'
+                    : 'Impor Penugasan Guru & Wali Kelas dari Excel'}
+                </h3>
+                <p className="text-xs text-[#55665F]">
+                  {importKind === 'teachers'
+                    ? 'Tanpa kolom email/password. PIN guru lama dan akun Admin tidak pernah terhapus.'
+                    : 'Pastikan Data Guru & Kelas sudah tersedia sebelum mengimpor penugasan.'}
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => setImportMode(null)}
+                onClick={() => setImportKind(null)}
                 className="w-9 h-9 rounded-lg flex items-center justify-center text-[#55665F]"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-[#F7FAF8] border border-[#E2E8E5]">
-                <p className="text-xs text-[#55665F]">
-                  {importMode === 'teachers'
-                    ? 'Tanpa kolom email atau password. Impor ulang guru tidak menghapus PIN guru yang sudah aktif.'
-                    : 'Pastikan Data Guru & Kelas sudah tersedia sebelum mengimpor penugasan.'}
-                </p>
-                <button
-                  type="button"
-                  onClick={() =>
-                    importMode === 'teachers'
-                      ? downloadTeacherTemplateXlsx()
-                      : downloadAssignmentTemplateXlsx()
-                  }
-                  className="h-9 px-3 rounded-lg bg-white border border-[#0B4F35] text-[#0B4F35] text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <FileSpreadsheet className="w-3.5 h-3.5" />
-                  Unduh Template
-                </button>
+
+            <div className="p-6 space-y-5">
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-[#111815]">
+                    1. Pilih File Excel (.xlsx / .xls)
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      importKind === 'teachers'
+                        ? downloadTeacherTemplateXlsx()
+                        : downloadAssignmentTemplateXlsx()
+                    }
+                    className="text-xs font-semibold text-[#0B4F35] hover:underline inline-flex items-center gap-1"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    Unduh Template Excel
+                  </button>
+                </div>
+                <ExcelDropzone
+                  selectedFileName={importFile?.name || ''}
+                  selectedFileSize={importFile?.size}
+                  rowCount={parsedExcel?.rows.length}
+                  disabled={importing}
+                  onFileSelected={handleFileFromDropzone}
+                  onClear={() => {
+                    setImportFile(null);
+                    setParsedExcel(null);
+                    setImportPreview(null);
+                    setImportResult(null);
+                  }}
+                />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#111815] mb-1">
-                    Pilih File Excel (.xlsx / .xls)
-                  </label>
-                  <input
-                    type="file"
-                    accept=".xlsx,.xls,.csv"
-                    onChange={handleExcelPick}
-                    className="w-full text-xs"
-                  />
-                </div>
-                {importMode === 'teachers' && (
-                  <div>
-                    <label className="block text-xs font-semibold text-[#111815] mb-1">
-                      Jika Kode/Nama Guru Sudah Ada
-                    </label>
-                    <select
-                      value={duplicateMode}
-                      onChange={(e) => setDuplicateMode(e.target.value as 'skip' | 'update')}
-                      className="w-full h-10 px-3 rounded-xl border border-[#CBD5D0] text-xs bg-white"
+              {importKind === 'teachers' && (
+                <div className="space-y-2">
+                  <p className="text-xs font-bold text-[#111815]">2. Pilih Mode Impor Data Guru</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setTeacherImportMode('add')}
+                      className={`p-3 rounded-xl border text-left transition-colors ${
+                        teacherImportMode === 'add'
+                          ? 'border-[#0B4F35] bg-[#EBF4F0]'
+                          : 'border-[#E2E8E5] bg-white hover:bg-[#FAFBF9]'
+                      }`}
                     >
-                      <option value="update">Perbarui Data (PIN tetap aman)</option>
-                      <option value="skip">Lewati Duplikat</option>
-                    </select>
+                      <p className="text-xs font-bold text-[#111815]">Tambahkan Data Baru</p>
+                      <p className="text-[11px] text-[#55665F] mt-0.5">
+                        Hanya tambah guru baru; kode/nama lama dilewati.
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTeacherImportMode('update')}
+                      className={`p-3 rounded-xl border text-left transition-colors ${
+                        teacherImportMode === 'update'
+                          ? 'border-[#0B4F35] bg-[#EBF4F0]'
+                          : 'border-[#E2E8E5] bg-white hover:bg-[#FAFBF9]'
+                      }`}
+                    >
+                      <p className="text-xs font-bold text-[#111815]">Perbarui Data Lama</p>
+                      <p className="text-[11px] text-[#55665F] mt-0.5">
+                        Perbarui nama/HP/kode & tambah guru baru. PIN lama tetap aman.
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTeacherImportMode('replace_active')}
+                      className={`p-3 rounded-xl border text-left transition-colors ${
+                        teacherImportMode === 'replace_active'
+                          ? 'border-amber-600 bg-amber-50'
+                          : 'border-[#E2E8E5] bg-white hover:bg-[#FAFBF9]'
+                      }`}
+                    >
+                      <p className="text-xs font-bold text-amber-950">Ganti Daftar Aktif</p>
+                      <p className="text-[11px] text-amber-900/80 mt-0.5">
+                        Guru aktif di luar Excel dinonaktifkan/diarsipkan (+ auto-backup). Admin aman.
+                      </p>
+                    </button>
                   </div>
-                )}
-              </div>
+                </div>
+              )}
+
+              {parsedExcel && importKind === 'teachers' && importPreview && (
+                <div className="p-4 rounded-xl bg-[#FAFBF9] border border-[#E2E8E5] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-[#111815]">
+                      Pratinjau Dampak Sebelum Impor
+                    </p>
+                    {previewLoading && (
+                      <span className="text-[11px] text-[#55665F]">Menghitung...</span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div className="p-2.5 rounded-xl bg-[#EBF4F0] border border-[#0B4F35]/20">
+                      <p className="text-[11px] text-[#0B4F35]">Ditambahkan</p>
+                      <p className="text-lg font-bold text-[#0B4F35]">{importPreview.toAddCount}</p>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200">
+                      <p className="text-[11px] text-blue-700">Diperbarui</p>
+                      <p className="text-lg font-bold text-blue-800">{importPreview.toUpdateCount}</p>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-100 border border-slate-200">
+                      <p className="text-[11px] text-slate-600">Dilewati</p>
+                      <p className="text-lg font-bold text-slate-800">{importPreview.toSkipCount}</p>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200">
+                      <p className="text-[11px] text-amber-800">Diarsipkan</p>
+                      <p className="text-lg font-bold text-amber-900">{importPreview.toArchiveCount}</p>
+                    </div>
+                  </div>
+                  {teacherImportMode === 'replace_active' && (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-start gap-2">
+                      <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+                      <span>
+                        Cadangan otomatis dibuat sebelum mengganti daftar guru aktif. Guru lama yang
+                        tidak ada di Excel akan dinonaktifkan; PIN guru yang tetap ada dan akun
+                        Administrator tidak akan terganggu.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {parsedExcel && (
                 <>
                   <p className="text-xs text-[#55665F]">
                     Sheet dibaca: <strong className="text-[#111815]">{parsedExcel.sheetName}</strong>{' '}
-                    ({parsedExcel.rows.length} baris data)
+                    ({parsedExcel.rows.length} baris data — tampil 6 baris awal)
                   </p>
                   <div className="max-h-48 overflow-auto border border-[#E2E8E5] rounded-xl">
                     <table className="w-full text-xs text-left">
@@ -1273,14 +1781,20 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
               {importResult && (
                 <div className="p-4 rounded-xl bg-[#EBF4F0] border border-[#0B4F35]/30 text-xs text-[#0B4F35] space-y-1">
                   <p className="font-bold">
-                    Hasil Impor: {importResult.imported} berhasil
+                    Hasil Impor: {importResult.imported} baru
                     {importResult.updated !== undefined ? ` · ${importResult.updated} diperbarui` : ''}
                     {importResult.skipped !== undefined ? ` · ${importResult.skipped} dilewati` : ''}
+                    {importResult.archived !== undefined && importResult.archived > 0
+                      ? ` · ${importResult.archived} diarsipkan`
+                      : ''}
                     {importResult.homeroomsSet !== undefined
                       ? ` · ${importResult.homeroomsSet} wali kelas`
                       : ''}
                     {' · '}
                     {importResult.failed} gagal
+                    {importResult.backupSnapshotId
+                      ? ` · Cadangan #${importResult.backupSnapshotId}`
+                      : ''}
                   </p>
                   {importResult.errors.slice(0, 8).map((er, i) => (
                     <p key={i} className="text-red-700">
@@ -1293,7 +1807,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
               <div className="pt-3 border-t border-[#EEF2F0] flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setImportMode(null)}
+                  onClick={() => setImportKind(null)}
                   className="h-10 px-4 rounded-xl border border-[#CBD5D0] text-xs font-semibold"
                 >
                   Tutup
@@ -1302,10 +1816,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   type="button"
                   disabled={importing || !parsedExcel || parsedExcel.rows.length === 0}
                   onClick={handleRunImport}
-                  className="h-10 px-5 rounded-xl bg-[#0B4F35] text-white text-xs font-semibold disabled:opacity-50"
+                  className="h-10 px-5 rounded-xl bg-[#0B4F35] hover:bg-[#073825] text-white text-xs font-bold disabled:opacity-50"
                 >
                   {importing
-                    ? 'Mengimpor...'
+                    ? 'Memproses Impor...'
                     : `Proses Impor (${parsedExcel?.rows.length || 0})`}
                 </button>
               </div>

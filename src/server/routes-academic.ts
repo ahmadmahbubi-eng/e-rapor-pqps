@@ -44,6 +44,13 @@ import {
   writeAuditLog,
 } from './auth.ts';
 import {
+  buildFullBackupBundle,
+  computeBackupChecksum as computeBackupChecksumShared,
+  getBackupSnapshotById,
+  listBackupSnapshots,
+  SUPPORTED_BACKUP_VERSIONS as SHARED_SUPPORTED_BACKUP_VERSIONS,
+} from './backupService.ts';
+import {
   buildBulkFullReportCards,
   buildFullReportCard,
   getClassStudentsForYear,
@@ -1738,141 +1745,69 @@ academicRouter.delete('/settings/competency-templates/:id', requireAuth, require
 });
 
 function computeBackupChecksum(payload: Record<string, unknown>): string {
-  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  return computeBackupChecksumShared(payload);
 }
+
+// List restorable automatic & manual DB backup snapshots (Super Admin / Admin)
+academicRouter.get('/backup/snapshots', requireAuth, requireRole(['super_admin']), async (_req, res) => {
+  try {
+    const snapshots = await listBackupSnapshots(25);
+    res.json(snapshots);
+  } catch (error) {
+    console.error('List backup snapshots error:', error);
+    res.status(500).json({ error: 'Gagal memuat daftar snapshot cadangan.' });
+  }
+});
+
+// Download a stored backup snapshot as JSON file payload
+academicRouter.get('/backup/snapshots/:id/download', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID snapshot tidak valid.' });
+    const snap = await getBackupSnapshotById(id);
+    if (!snap || !snap.parsed) {
+      return res.status(404).json({ error: 'Snapshot cadangan tidak ditemukan.' });
+    }
+    res.json(snap.parsed);
+  } catch (error) {
+    console.error('Download backup snapshot error:', error);
+    res.status(500).json({ error: 'Gagal mengunduh snapshot cadangan.' });
+  }
+});
 
 // Full Backup Export (Super Admin only — excludes password hashes & UIDs, includes SHA-256 checksum & history)
 academicRouter.get('/backup/export', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
   try {
-    const [
-      appSettings,
-      yrRows,
-      semRows,
-      clsRows,
-      subjRows,
-      csRows,
-      catRows,
-      tplRows,
-      stuRows,
-      enrRows,
-      teaRows,
-      taRows,
-      hrRows,
-      grdRows,
-      rkRows,
-      ntRows,
-      prRows,
-      rcRows,
-      rvRows,
-      safeProfiles,
-      roleRows,
-    ] = await Promise.all([
-      getAppSettings(),
-      db.select().from(academicYears),
-      db.select().from(semesters),
-      db.select().from(classes),
-      db.select().from(subjects),
-      db.select().from(classSubjects),
-      db.select().from(gradeCategories),
-      db.select().from(competencyTemplates),
-      db.select().from(students),
-      db.select().from(studentEnrollments),
-      db.select().from(teachers),
-      db.select().from(teacherAssignments),
-      db.select().from(homeroomAssignments),
-      db.select().from(grades),
-      db.select().from(rankings),
-      db.select().from(homeroomNotes),
-      db.select().from(promotionDecisions),
-      db.select().from(reportCards),
-      db.select().from(reportVersions),
-      db
-        .select({
-          id: profiles.id,
-          username: profiles.username,
-          email: profiles.email,
-          fullName: profiles.fullName,
-          phone: profiles.phone,
-          isActive: profiles.isActive,
-          isDemo: profiles.isDemo,
-        })
-        .from(profiles),
-      db.select().from(userRoles),
-    ]);
+    const bundle = await buildFullBackupBundle();
 
-    const rolesByProfile = new Map<number, string[]>();
-    for (const ur of roleRows) {
-      const list = rolesByProfile.get(ur.profileId) || [];
-      list.push(ur.role);
-      rolesByProfile.set(ur.profileId, list);
-    }
-
-    const userDirectory = safeProfiles.map((p) => ({
-      ...p,
-      roles: rolesByProfile.get(p.id) || [],
-    }));
-
-    const dataPayload = {
-      settings: appSettings,
-      academicYears: yrRows,
-      semesters: semRows,
-      classes: clsRows,
-      subjects: subjRows,
-      classSubjects: csRows,
-      gradeCategories: catRows,
-      competencyTemplates: tplRows,
-      students: stuRows,
-      studentEnrollments: enrRows,
-      teachers: teaRows,
-      teacherAssignments: taRows,
-      homeroomAssignments: hrRows,
-      grades: grdRows,
-      rankings: rkRows,
-      homeroomNotes: ntRows,
-      promotionDecisions: prRows,
-      reportCards: rcRows,
-      reportVersions: rvRows,
-      userDirectory,
-    };
-
-    const checksum = computeBackupChecksum(dataPayload);
-
-    await appendBackupHistory({
-      type: 'manual_download',
-      actorName: req.session!.fullName,
-      schemaVersion: '1.2',
-      checksumShort: checksum.slice(0, 12),
-      counts: {
-        students: stuRows.length,
-        grades: grdRows.length,
-        reportCards: rcRows.length,
-        teachers: teaRows.length,
+    await appendBackupHistory(
+      {
+        type: 'manual_download',
+        actorName: req.session!.fullName,
+        schemaVersion: bundle.schemaVersion,
+        checksumShort: bundle.checksumShort,
+        counts: bundle.counts,
+        note: 'Unduhan cadangan penuh JSON oleh Administrator',
       },
-      note: 'Unduhan cadangan penuh JSON oleh Super Admin',
-    }, req.session!.profileId);
+      req.session!.profileId
+    );
 
     await writeAuditLog({
       session: req.session!,
       activeRole: req.activeRole,
       action: 'EXPORT_BACKUP',
       entityType: 'system',
-      summary: `Mengunduh cadangan penuh JSON (${stuRows.length} santri, ${grdRows.length} nilai, ${rvRows.length} arsip rapor)`,
+      summary: `Mengunduh cadangan penuh JSON (${bundle.counts.students} santri, ${bundle.counts.teachers} guru, ${bundle.counts.grades} nilai, ${bundle.counts.reportVersions} arsip rapor)`,
     });
 
-    res.json({
-      schemaVersion: '1.2',
-      exportedAt: new Date().toISOString(),
-      app: 'E-RAPOR PQPS',
-      checksum,
-      ...dataPayload,
-    });
+    res.json(bundle.fullObject);
   } catch (error) {
     console.error('Export backup error:', error);
     res.status(500).json({ error: 'Gagal mengekspor cadangan data.' });
   }
 });
 
-const SUPPORTED_BACKUP_VERSIONS = new Set(['1.0', '1.1', '1.2']);
+const SUPPORTED_BACKUP_VERSIONS = SHARED_SUPPORTED_BACKUP_VERSIONS;
 
 // Dry-run Backup Validation (Super Admin only — verifies format, version, checksum, and counts without modifying DB)
 academicRouter.post('/backup/validate', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
@@ -2161,6 +2096,37 @@ academicRouter.post('/backup/restore', requireAuth, requireRole(['super_admin'])
         }
       }
 
+      if (Array.isArray(backup.teachers)) {
+        for (const tea of backup.teachers) {
+          if (!tea?.id || !tea?.fullName) continue;
+          await tx
+            .insert(teachers)
+            .values({
+              id: Number(tea.id),
+              profileId: null,
+              fullName: String(tea.fullName),
+              title: String(tea.title || ''),
+              teacherCode: tea.teacherCode ? String(tea.teacherCode) : null,
+              gender: tea.gender === 'P' ? 'P' : 'L',
+              phone: String(tea.phone || ''),
+              email: String(tea.email || ''),
+              isActive: tea.isActive !== false,
+              allowPinSetup: Boolean(tea.allowPinSetup),
+              isDemo: Boolean(tea.isDemo),
+            })
+            .onConflictDoUpdate({
+              target: teachers.id,
+              set: {
+                fullName: String(tea.fullName),
+                title: String(tea.title || ''),
+                gender: tea.gender === 'P' ? 'P' : 'L',
+                phone: String(tea.phone || ''),
+                isActive: tea.isActive !== false,
+              },
+            });
+        }
+      }
+
       if (Array.isArray(backup.grades)) {
         for (const g of backup.grades) {
           if (!g?.studentId || !g?.subjectId || !g?.classId || !g?.semesterId) continue;
@@ -2288,5 +2254,181 @@ academicRouter.post('/backup/restore', requireAuth, requireRole(['super_admin'])
     res.status(500).json({
       error: 'Gagal memulihkan cadangan (transaksi dibatalkan otomatis sehingga data lama tetap aman).',
     });
+  }
+});
+
+// Restore directly from a stored DB snapshot ID (reuses same password + PULIHKAN_DATA + checksum + transaction safety)
+academicRouter.post('/backup/snapshots/:id/restore', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID snapshot tidak valid.' });
+    const confirmRestore = String(req.body?.confirmRestore || '').trim();
+    const currentPassword = String(req.body?.currentPassword || '');
+    if (confirmRestore !== 'PULIHKAN_DATA') {
+      return res.status(400).json({
+        error: 'Konfirmasi tidak valid. Ketik PULIHKAN_DATA untuk memulihkan snapshot.',
+      });
+    }
+    const actorProf = (
+      await db.select().from(profiles).where(eq(profiles.id, req.session!.profileId)).limit(1)
+    )[0];
+    if (!actorProf?.passwordHash || !verifyPassword(currentPassword, actorProf.passwordHash)) {
+      return res.status(403).json({ error: 'Kata sandi Admin tidak sesuai.' });
+    }
+
+    const snap = await getBackupSnapshotById(id);
+    if (!snap || !snap.parsed) {
+      return res.status(404).json({ error: 'Snapshot cadangan tidak ditemukan.' });
+    }
+    const backup = snap.parsed as Record<string, unknown>;
+    const { schemaVersion: _sv, exportedAt: _ea, app: _app, checksum: _cs, ...rest } = backup;
+    if (computeBackupChecksum(rest) !== snap.checksum) {
+      return res.status(400).json({ error: 'Checksum snapshot tidak valid. Pemulihan dibatalkan.' });
+    }
+
+    let studentsRestored = 0;
+    let teachersRestored = 0;
+    let gradesRestored = 0;
+    await db.transaction(async (tx) => {
+      if (Array.isArray(backup.classes)) {
+        for (const c of backup.classes as Array<Record<string, unknown>>) {
+          if (!c?.id || !c?.academicYearId || !c?.name) continue;
+          await tx
+            .insert(classes)
+            .values({
+              id: Number(c.id),
+              academicYearId: Number(c.academicYearId),
+              name: String(c.name),
+              genderGroup: c.genderGroup === 'P' ? 'P' : 'L',
+              pesantrenLevel: String(c.pesantrenLevel || 'IV (Empat)'),
+              levelOrder: Number(c.levelOrder || 1),
+              isActive: c.isActive !== false,
+              isDemo: Boolean(c.isDemo),
+            })
+            .onConflictDoUpdate({
+              target: classes.id,
+              set: { name: String(c.name), isActive: c.isActive !== false },
+            });
+        }
+      }
+      if (Array.isArray(backup.students)) {
+        for (const st of backup.students as Array<Record<string, unknown>>) {
+          if (!st?.id || !st?.fullName) continue;
+          const nisVal = String(st.nis || st.nism || st.nisn || '').trim() || null;
+          await tx
+            .insert(students)
+            .values({
+              id: Number(st.id),
+              fullName: String(st.fullName),
+              nis: nisVal,
+              nism: st.nism ? String(st.nism) : null,
+              nisn: st.nisn ? String(st.nisn) : null,
+              gender: st.gender === 'P' ? 'P' : 'L',
+              birthPlace: String(st.birthPlace || ''),
+              birthDate: String(st.birthDate || ''),
+              currentClassId: st.currentClassId ? Number(st.currentClassId) : null,
+              pesantrenClass: String(st.pesantrenClass || 'IV (Empat)'),
+              parentName: String(st.parentName || ''),
+              parentWhatsapp: String(st.parentWhatsapp || ''),
+              address: String(st.address || ''),
+              entryYear: st.entryYear ? Number(st.entryYear) || 2024 : 2024,
+              status: String(st.status || 'active'),
+              isDemo: Boolean(st.isDemo),
+            })
+            .onConflictDoUpdate({
+              target: students.id,
+              set: {
+                fullName: String(st.fullName),
+                nis: nisVal,
+                status: String(st.status || 'active'),
+                currentClassId: st.currentClassId ? Number(st.currentClassId) : null,
+              },
+            });
+          studentsRestored++;
+        }
+      }
+      if (Array.isArray(backup.teachers)) {
+        for (const tea of backup.teachers as Array<Record<string, unknown>>) {
+          if (!tea?.id || !tea?.fullName) continue;
+          await tx
+            .insert(teachers)
+            .values({
+              id: Number(tea.id),
+              profileId: null,
+              fullName: String(tea.fullName),
+              title: String(tea.title || ''),
+              teacherCode: tea.teacherCode ? String(tea.teacherCode) : null,
+              gender: tea.gender === 'P' ? 'P' : 'L',
+              phone: String(tea.phone || ''),
+              email: String(tea.email || ''),
+              isActive: tea.isActive !== false,
+              allowPinSetup: Boolean(tea.allowPinSetup),
+              isDemo: Boolean(tea.isDemo),
+            })
+            .onConflictDoUpdate({
+              target: teachers.id,
+              set: {
+                fullName: String(tea.fullName),
+                isActive: tea.isActive !== false,
+              },
+            });
+          teachersRestored++;
+        }
+      }
+      if (Array.isArray(backup.grades)) {
+        for (const g of backup.grades as Array<Record<string, unknown>>) {
+          if (!g?.studentId || !g?.subjectId || !g?.classId || !g?.semesterId) continue;
+          await tx
+            .insert(grades)
+            .values({
+              studentId: Number(g.studentId),
+              subjectId: Number(g.subjectId),
+              classId: Number(g.classId),
+              semesterId: Number(g.semesterId),
+              score: g.score === null || g.score === undefined ? null : Number(g.score),
+              isNotApplicable: Boolean(g.isNotApplicable),
+              predicate: String(g.predicate || ''),
+              competencyText: String(g.competencyText || ''),
+              competencyMethod:
+                g.competencyMethod === 'manual' || g.competencyMethod === 'auto_edited'
+                  ? g.competencyMethod
+                  : 'auto',
+              advice: String(g.advice || ''),
+              isLocked: Boolean(g.isLocked),
+              version: Number(g.version || 1),
+              isDemo: Boolean(g.isDemo),
+              updatedAt: new Date(),
+            })
+            .onConflictDoUpdate({
+              target: [grades.studentId, grades.subjectId, grades.semesterId],
+              set: {
+                score: g.score === null || g.score === undefined ? null : Number(g.score),
+                isNotApplicable: Boolean(g.isNotApplicable),
+                competencyText: String(g.competencyText || ''),
+                updatedAt: new Date(),
+              },
+            });
+          gradesRestored++;
+        }
+      }
+    });
+
+    await writeAuditLog({
+      session: req.session!,
+      activeRole: req.activeRole,
+      action: 'RESTORE_BACKUP_SNAPSHOT',
+      entityType: 'system',
+      entityId: id,
+      summary: `Memulihkan Snapshot #${id} (${studentsRestored} santri, ${teachersRestored} guru, ${gradesRestored} nilai)`,
+    });
+    await broadcastEvent('data:changed', { entity: 'backup_restore' });
+    res.json({
+      ok: true,
+      restored: { students: studentsRestored, teachers: teachersRestored, grades: gradesRestored },
+      message: `Snapshot #${id} berhasil dipulihkan (${studentsRestored} santri, ${teachersRestored} guru, ${gradesRestored} nilai).`,
+    });
+  } catch (error) {
+    console.error('Restore snapshot error:', error);
+    res.status(500).json({ error: 'Gagal memulihkan snapshot cadangan.' });
   }
 });

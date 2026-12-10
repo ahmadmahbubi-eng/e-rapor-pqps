@@ -1,5 +1,30 @@
 # Riwayat Perubahan (CHANGELOG) — E-RAPOR PQPS
 
+## v1.3.0 — Pengelolaan Massal Aman, Login PIN Guru Langsung & PWA Sempurna
+
+### Login Guru Langsung Tanpa Kode Aktivasi
+- Menyederhanakan login guru pertama kali: cukup **pilih nama → buat PIN 6 angka sendiri → langsung masuk ke dashboard** tanpa perlu kode aktivasi WhatsApp.
+- Perlindungan transaksi atomik (`SELECT ... FOR UPDATE` + `WHERE password_hash IS NULL`) mencegah pembuatan PIN ganda secara bersamaan dan melindungi guru yang sudah memiliki PIN.
+- Menyediakan tombol satu klik bagi Admin: **Buka / Tutup Masa Pembuatan PIN Guru** secara global maupun izin khusus per guru (`allow_pin_setup`), filter status (`Aktif`, `Belum Membuat PIN`, `Nonaktif`), tanggal aktivasi & login terakhir, serta **Reset PIN** langsung yang otomatis mencabut seluruh sesi perangkat lama.
+- Dukungan penuh autofill pengelola kata sandi bawaan HP/laptop, opsi **Ingat Perangkat Saya** aktif otomatis, tombol **Ganti Akun**, serta penyimpanan sesi `HttpOnly` yang dapat dicabut kapan saja (tanpa pernah menyimpan PIN plaintext).
+
+### Pengelolaan Massal Aman & Snapshot Cadangan Otomatis
+- Menambahkan checkbox per baris, pilih semua halaman aktif vs **pilih seluruh hasil filter**, **Arsipkan Terpilih**, **Hapus Terpilih**, serta **Hapus Semua** (per kelas, per jenis kelamin L/P, hasil filter, atau seluruh data) pada **Data Santri** dan **Data Guru**.
+- Setiap penghapusan massal wajib melalui pratinjau dampak, konfirmasi frasa `HAPUS DATA`, verifikasi kata sandi Admin, pembuatan **Snapshot Cadangan Otomatis JSON SHA-256** (`system_backups`) sebelum eksekusi (batal otomatis bila cadangan gagal), transaksi PostgreSQL penuh, dan pencatatan Audit Log.
+- Data santri yang memiliki nilai/rapor (termasuk rapor final) dan guru yang memiliki penugasan/riwayat nilai **otomatis diarsipkan** agar tidak merusak arsip akademik; akun Administrator tidak pernah terpengaruh penghapusan guru.
+- Menambahkan daftar **Snapshot Cadangan Otomatis** di **Pengaturan → Backup & Restore** dengan tombol **Unduh JSON** dan **Pulihkan**.
+
+### Impor Excel 3 Mode & Uploader Modern
+- Mengganti input file bawaan dengan komponen `ExcelDropzone` bertombol hijau besar **`PILIH FILE EXCEL`**, drag-and-drop laptop, pemilihan file ramah HP, serta pratinjau file terpilih.
+- Mendukung 3 mode impor Excel untuk Santri dan Guru: **Tambahkan Data Baru**, **Perbarui Data Lama**, dan **Ganti Daftar Aktif** (dengan pratinjau jumlah tambah/perbarui/arsip dan cadangan otomatis sebelum mengganti).
+
+### Penyempurnaan PWA, Performa & Migrasi Neon Aman
+- Memperbarui Service Worker (`erapor-pqps-v1.3.0`) dengan pembaruan otomatis (`SKIP_WAITING` + notifikasi muat ulang), pengecualian ketat `/api/*`, indikator offline yang jelas, serta tombol **Instal Aplikasi** di halaman Login, Beranda Guru, Beranda Admin, dan Sidebar (otomatis tersembunyi saat sudah terinstal).
+- Menambahkan pagination (25/50/100 per halaman) pada Data Santri dan Data Guru serta indeks database baru untuk akses cepat di HP spesifikasi rendah.
+- Menyediakan migrasi SQL aditif aman 100% kompatibel **Neon PostgreSQL**: `supabase/migrations/003_v1_3_0_neon_upgrade.sql` tanpa menghapus atau mereset data produksi yang sudah berjalan.
+
+---
+
 ## v1.2.0 — Production Ready (Operasional Pondok)
 
 ### Keamanan & Autentikasi

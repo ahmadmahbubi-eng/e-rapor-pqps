@@ -137,7 +137,15 @@ export default function App() {
   const [restoringSession, setRestoringSession] = useState(true);
   const [realtimeTick, setRealtimeTick] = useState(0);
   const isOnline = useOnlineStatus();
-  const { isInstalled } = usePWAInstall();
+  const { canPrompt, isInstalled, updateAvailable, promptInstall, applyAppUpdate } = usePWAInstall();
+
+  const handleSmartInstall = useCallback(async () => {
+    if (canPrompt) {
+      const ok = await promptInstall();
+      if (ok) return;
+    }
+    setPwaModalOpen(true);
+  }, [canPrompt, promptInstall]);
 
   // Initial bootstrap + revocable server session recovery (/api/auth/me)
   useEffect(() => {
@@ -263,10 +271,18 @@ export default function App() {
     e.preventDefault();
     setPwMsg(null);
     const isTeacherUser = !isAdminRole(activeRole);
-    if (pwForm.newPassword.length < 6) {
+    if (isTeacherUser) {
+      if (!/^\d{6}$/.test(pwForm.newPassword.trim())) {
+        setPwMsg({
+          type: 'err',
+          text: 'PIN baru wajib terdiri dari tepat 6 angka (0-9).',
+        });
+        return;
+      }
+    } else if (pwForm.newPassword.length < 6) {
       setPwMsg({
         type: 'err',
-        text: isTeacherUser ? 'PIN baru minimal 6 karakter.' : 'Kata sandi baru minimal 6 karakter.',
+        text: 'Kata sandi baru minimal 6 karakter.',
       });
       return;
     }
@@ -281,9 +297,13 @@ export default function App() {
       if (isTeacherUser) {
         await apiRequest('/auth/teacher/change-pin', {
           method: 'POST',
-          body: { oldPin: pwForm.oldPassword, newPin: pwForm.newPassword },
+          body: {
+            oldPin: pwForm.oldPassword.trim(),
+            newPin: pwForm.newPassword.trim(),
+            confirmPin: pwForm.confirm.trim(),
+          },
         });
-        setPwMsg({ type: 'ok', text: 'PIN pribadi Anda berhasil diperbarui.' });
+        setPwMsg({ type: 'ok', text: 'PIN pribadi 6 angka Anda berhasil diperbarui.' });
       } else {
         await apiRequest('/auth/change-password', {
           method: 'POST',
@@ -304,8 +324,8 @@ export default function App() {
   const handleForcedChangePin = async (e: React.FormEvent) => {
     e.preventDefault();
     setForcedPinError('');
-    if (forcedPinForm.newPin.trim().length < 6) {
-      setForcedPinError('PIN baru minimal 6 angka atau karakter.');
+    if (!/^\d{6}$/.test(forcedPinForm.newPin.trim())) {
+      setForcedPinError('PIN baru wajib terdiri dari tepat 6 angka (0-9).');
       return;
     }
     if (forcedPinForm.newPin !== forcedPinForm.confirmPin) {
@@ -316,7 +336,7 @@ export default function App() {
     try {
       await apiRequest('/auth/teacher/change-pin', {
         method: 'POST',
-        body: { newPin: forcedPinForm.newPin },
+        body: { newPin: forcedPinForm.newPin.trim(), confirmPin: forcedPinForm.confirmPin.trim() },
       });
       setForcedPinForm({ newPin: '', confirmPin: '' });
       if (session) {
@@ -483,7 +503,7 @@ export default function App() {
           {!isInstalled && (
             <button
               type="button"
-              onClick={() => setPwaModalOpen(true)}
+              onClick={handleSmartInstall}
               className="w-full h-10 px-3 rounded-xl border border-[#0B4F35]/30 bg-[#EBF4F0] text-[#0B4F35] text-xs font-semibold flex items-center gap-2 hover:bg-[#DCECE5]"
             >
               <Download className="w-4 h-4 shrink-0" />
@@ -570,12 +590,26 @@ export default function App() {
           </div>
         </header>
 
+        {/* Service Worker Auto-Update Banner (Installed PWA gets fresh version without reinstall) */}
+        {updateAvailable && (
+          <div className="bg-[#EBF4F0] border-b border-[#0B4F35]/20 px-4 py-2 text-xs font-medium text-[#0B4F35] flex items-center justify-between gap-2 no-print">
+            <span>Versi terbaru E-RAPOR PQPS siap digunakan tanpa instal ulang.</span>
+            <button
+              type="button"
+              onClick={applyAppUpdate}
+              className="px-3 py-1 rounded-lg bg-[#0B4F35] text-white font-bold text-[11px] hover:bg-[#073825] shrink-0"
+            >
+              Muat Ulang Sekarang
+            </button>
+          </div>
+        )}
+
         {/* Offline Banner */}
         {!isOnline && (
           <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs font-medium text-amber-900 flex items-center gap-2 no-print">
             <WifiOff className="w-4 h-4 shrink-0" />
-            Koneksi internet terputus. Perubahan nilai sementara akan disimpan sebagai draf lokal dan
-            siap disinkronkan saat tersambung kembali.
+            Koneksi internet terputus (Offline). Data tidak disimpan ke server sebelum internet
+            tersambung kembali; perubahan nilai sementara ditampung sebagai draf lokal.
           </div>
         )}
 
@@ -588,6 +622,8 @@ export default function App() {
               activeRole={activeRole}
               isHomeroom={currentIsHomeroom}
               userName={session.fullName}
+              isInstalled={isInstalled}
+              onInstallApp={handleSmartInstall}
               onNavigate={handleNavigate}
             />
           )}
@@ -754,12 +790,12 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setMobileMenuOpen(false);
-                    setPwaModalOpen(true);
+                    handleSmartInstall();
                   }}
                   className="w-full h-11 rounded-xl bg-[#EBF4F0] text-[#0B4F35] text-xs font-semibold flex items-center justify-center gap-2"
                 >
                   <Download className="w-4 h-4" />
-                  Instal di HP / Layar Utama
+                  Instal Aplikasi di HP / Laptop
                 </button>
               )}
               <div className="flex gap-2">

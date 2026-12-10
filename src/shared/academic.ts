@@ -1,6 +1,6 @@
 import type { AppSettings, CompetencyTemplateDTO, FullReportCardDTO, GradeCategoryDTO } from './types.ts';
 
-export const APP_VERSION = '1.2.0';
+export const APP_VERSION = '1.3.0';
 
 export const DEFAULT_SUBJECTS_PQPS = [
   { code: 'BAR', name: 'Bahasa Arab', displayOrder: 1 },
@@ -98,6 +98,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   customStudentFields: [],
   allowAutoLockOnFinalize: true,
   sessionDurationDays: 30,
+  teacherPinActivationOpen: true,
 };
 
 export function getStudentNis(student: {

@@ -7,8 +7,8 @@ declare global {
 }
 
 /**
- * Creates a singleton PostgreSQL connection pool optimized for both:
- * - Supabase PostgreSQL Connection Pooler (Transaction :6543 / Session :5432) via DATABASE_URL
+ * Creates a singleton PostgreSQL connection pool optimized for:
+ * - Neon PostgreSQL & Supabase PostgreSQL Connection Pooler via DATABASE_URL
  * - Standard PostgreSQL / Cloud SQL via SQL_HOST, SQL_PORT, SQL_USER, SQL_PASSWORD, SQL_DB_NAME
  * - Vercel Serverless Functions (small max pool size + allowExitOnIdle to prevent connection exhaustion)
  */
@@ -18,6 +18,7 @@ export const createPool = () => {
     const databaseUrl = (process.env.DATABASE_URL || '').trim();
     const useSsl =
       process.env.SQL_SSL === 'true' ||
+      databaseUrl.includes('neon.tech') ||
       databaseUrl.includes('supabase.co') ||
       databaseUrl.includes('supabase.com') ||
       databaseUrl.includes('sslmode=require') ||

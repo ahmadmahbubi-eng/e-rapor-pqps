@@ -1,61 +1,125 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js';
 import { apiRequest } from './api.ts';
 import type { RoleType } from '../shared/types.ts';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
+// Keep captured prompt across views (LoginView -> DashboardView)
+let globalDeferredPrompt: BeforeInstallPromptEvent | null = null;
+
 export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(
+    globalDeferredPrompt
+  );
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
+  const [isAndroid, setIsAndroid] = useState(false);
+  const [updateAvailable, setUpdateAvailable] = useState(false);
 
   useEffect(() => {
-    const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
-    setIsInstalled(isStandalone);
-
     const ua = window.navigator.userAgent.toLowerCase();
     setIsIOS(/iphone|ipad|ipod/.test(ua));
+    setIsAndroid(/android/.test(ua));
 
-    const handleBeforeInstallPrompt = (e: Event) => {
+    const checkStandalone = () =>
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+
+    setIsInstalled(checkStandalone());
+
+    const handler = (e: Event) => {
       e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
+      globalDeferredPrompt = e as BeforeInstallPromptEvent;
+      setDeferredPrompt(globalDeferredPrompt);
     };
-    const handleAppInstalled = () => {
+    const installedHandler = () => {
+      globalDeferredPrompt = null;
       setIsInstalled(true);
       setDeferredPrompt(null);
     };
 
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', handleAppInstalled);
+    window.addEventListener('beforeinstallprompt', handler);
+    window.addEventListener('appinstalled', installedHandler);
+
+    // Watch Service Worker updates so installed PWA updates automatically without reinstall
+    let onControllerChange: (() => void) | null = null;
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistration().then((reg) => {
+        if (!reg) return;
+        if (reg.waiting) setUpdateAvailable(true);
+        reg.addEventListener('updatefound', () => {
+          const worker = reg.installing;
+          if (!worker) return;
+          worker.addEventListener('statechange', () => {
+            if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+              setUpdateAvailable(true);
+            }
+          });
+        });
+      });
+
+      let refreshed = false;
+      onControllerChange = () => {
+        if (refreshed) return;
+        refreshed = true;
+        window.location.reload();
+      };
+      navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    }
+
     return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', handleAppInstalled);
+      window.removeEventListener('beforeinstallprompt', handler);
+      window.removeEventListener('appinstalled', installedHandler);
+      if (onControllerChange && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+      }
     };
   }, []);
 
-  const install = async () => {
-    if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
+  const promptInstall = useCallback(async () => {
+    const promptObj = deferredPrompt || globalDeferredPrompt;
+    if (!promptObj) return false;
+    await promptObj.prompt();
+    const { outcome } = await promptObj.userChoice;
     if (outcome === 'accepted') {
-      setIsInstalled(true);
+      globalDeferredPrompt = null;
       setDeferredPrompt(null);
+      setIsInstalled(true);
       return true;
     }
     return false;
-  };
+  }, [deferredPrompt]);
+
+  const applyAppUpdate = useCallback(() => {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistration().then((reg) => {
+        if (reg?.waiting) {
+          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        } else {
+          window.location.reload();
+        }
+      });
+    } else {
+      window.location.reload();
+    }
+  }, []);
+
+  const canPrompt = Boolean(deferredPrompt || globalDeferredPrompt);
 
   return {
-    isInstallable: Boolean(deferredPrompt),
+    canPrompt,
+    isInstallable: canPrompt,
     isInstalled,
     isIOS,
-    install,
+    isAndroid,
+    updateAvailable,
+    promptInstall,
+    install: promptInstall,
+    applyAppUpdate,
   };
 }
 
@@ -63,154 +127,138 @@ export function useOnlineStatus() {
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
-
   useEffect(() => {
-    const onOnline = () => setIsOnline(true);
-    const onOffline = () => setIsOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
+    const on = () => setIsOnline(true);
+    const off = () => setIsOnline(false);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', off);
     return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', on);
+      window.removeEventListener('offline', off);
     };
   }, []);
-
   return isOnline;
 }
 
-interface RealtimeConfigResponse {
+interface RealtimeConfig {
   mode: 'supabase' | 'websocket' | 'polling';
   supabaseUrl?: string;
   supabaseAnonKey?: string;
-  channels: string[];
+  channel?: string;
+  channels?: string[];
 }
 
-/**
- * Unified real-time synchronization hook:
- * 1. On Vercel + Supabase: fetches HMAC-signed role-scoped channel list from /api/realtime/config
- *    and subscribes via @supabase/supabase-js Broadcast channels (zero PII in payload, strict role isolation).
- * 2. On persistent Node server (AI Studio / Cloud Run / VPS): connects via native /ws WebSocket.
- * 3. Graceful polling fallback if Supabase Realtime env vars are omitted on serverless.
- */
 export function useRealtimeSync(
   enabled: boolean,
-  activeRole: RoleType,
+  activeRole: RoleType | undefined,
   onEvent: (event: { type: string; payload?: Record<string, unknown> }) => void
 ) {
-  const [connected, setConnected] = useState(false);
-  const callbackRef = useRef(onEvent);
-  callbackRef.current = onEvent;
+  const onEventRef = useRef(onEvent);
+  onEventRef.current = onEvent;
 
   useEffect(() => {
-    if (!enabled) {
-      setConnected(false);
-      return;
-    }
+    if (!enabled) return;
 
-    let disposed = false;
+    let closed = false;
     let ws: WebSocket | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
     let supabaseClient: SupabaseClient | null = null;
-    const subscribedChannels: RealtimeChannel[] = [];
+    const supabaseChannels: RealtimeChannel[] = [];
+    let pollTimer: number | null = null;
+    let reconnectTimer: number | null = null;
 
-    const startWebSocket = () => {
-      if (disposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws`;
+    const triggerDebouncedEvent = (type: string, payload?: Record<string, unknown>) => {
+      if (closed) return;
+      onEventRef.current({ type, payload });
+    };
+
+    const startPollingFallback = () => {
+      if (pollTimer) window.clearInterval(pollTimer);
+      pollTimer = window.setInterval(() => {
+        if (document.visibilityState === 'visible' && navigator.onLine) {
+          triggerDebouncedEvent('sync:poll', {});
+        }
+      }, 25000);
+    };
+
+    const connectWebSocket = () => {
+      if (closed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       try {
-        ws = new WebSocket(wsUrl);
-        ws.onopen = () => setConnected(true);
-        ws.onclose = () => {
-          setConnected(false);
-          if (!disposed) {
-            reconnectTimer = setTimeout(startWebSocket, 4000);
-          }
-        };
-        ws.onerror = () => setConnected(false);
-        ws.onmessage = (evt) => {
+        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+        ws.onmessage = (msg) => {
           try {
-            const parsed = JSON.parse(String(evt.data));
-            if (parsed?.type && parsed.type !== 'connected' && parsed.type !== 'pong') {
-              callbackRef.current(parsed);
+            const parsed = JSON.parse(msg.data);
+            if (parsed?.type && parsed.type !== 'connected') {
+              triggerDebouncedEvent(parsed.type, parsed.payload);
             }
           } catch {
-            // ignore
+            // ignore malformed message
           }
         };
+        ws.onclose = () => {
+          if (!closed) {
+            reconnectTimer = window.setTimeout(connectWebSocket, 5000);
+          }
+        };
+        ws.onerror = () => {
+          ws?.close();
+        };
       } catch {
-        setConnected(false);
+        startPollingFallback();
       }
     };
 
-    const init = async () => {
-      try {
-        const cfg = await apiRequest<RealtimeConfigResponse>('/realtime/config');
-        if (disposed) return;
+    apiRequest<RealtimeConfig>('/realtime-config')
+      .then((cfg) => {
+        if (closed) return;
+        const channelsToJoin =
+          Array.isArray(cfg?.channels) && cfg.channels.length > 0
+            ? cfg.channels
+            : cfg?.channel
+            ? [cfg.channel]
+            : ['erapor-pqps-sync'];
 
-        if (cfg.mode === 'supabase' && cfg.supabaseUrl && cfg.supabaseAnonKey && cfg.channels.length > 0) {
+        if (cfg?.mode === 'supabase' && cfg.supabaseUrl && cfg.supabaseAnonKey) {
           supabaseClient = createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
-            auth: {
-              persistSession: false,
-              autoRefreshToken: false,
-              detectSessionInUrl: false,
-            },
-            realtime: {
-              params: { eventsPerSecond: 10 },
-            },
+            auth: { persistSession: false, autoRefreshToken: false },
           });
 
-          for (const topic of cfg.channels) {
+          for (const channelName of channelsToJoin) {
             const ch = supabaseClient
-              .channel(topic, { config: { broadcast: { self: false } } })
-              .on('broadcast', { event: 'erapor-sync' }, (msg) => {
+              .channel(channelName)
+              .on('broadcast', { event: 'erapor_event' }, (msg) => {
                 const body = msg?.payload as
                   | { type?: string; payload?: Record<string, unknown> }
                   | undefined;
                 if (body?.type) {
-                  callbackRef.current({ type: body.type, payload: body.payload });
+                  triggerDebouncedEvent(body.type, body.payload);
                 }
               })
-              .subscribe((status) => {
-                if (disposed) return;
-                if (status === 'SUBSCRIBED') setConnected(true);
-                if (status === 'CLOSED' || status === 'CHANNEL_ERROR') setConnected(false);
-              });
-            subscribedChannels.push(ch);
+              .subscribe();
+            supabaseChannels.push(ch);
           }
-          return;
+
+          startPollingFallback();
+        } else if (cfg?.mode === 'websocket') {
+          connectWebSocket();
+        } else {
+          startPollingFallback();
         }
-
-        if (cfg.mode === 'websocket') {
-          startWebSocket();
-          return;
-        }
-
-        // Fallback periodic refresh if neither Supabase Realtime nor WS is active
-        pollTimer = setInterval(() => {
-          if (document.visibilityState === 'visible') {
-            callbackRef.current({ type: 'data:changed' });
-          }
-        }, 25000);
-      } catch {
-        if (!disposed) startWebSocket();
-      }
-    };
-
-    init();
+      })
+      .catch(() => {
+        if (!closed) startPollingFallback();
+      });
 
     return () => {
-      disposed = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (pollTimer) clearInterval(pollTimer);
-      if (ws) ws.close();
+      closed = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (pollTimer) window.clearInterval(pollTimer);
+      ws?.close();
       if (supabaseClient) {
-        for (const ch of subscribedChannels) {
+        for (const ch of supabaseChannels) {
           supabaseClient.removeChannel(ch);
         }
       }
     };
   }, [enabled, activeRole]);
-
-  return connected;
 }

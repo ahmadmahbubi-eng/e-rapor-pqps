@@ -60,6 +60,7 @@ export const teachers = pgTable('teachers', {
   email: text('email').default(''),
   username: text('username').unique(),
   isActive: boolean('is_active').default(true).notNull(),
+  allowPinSetup: boolean('allow_pin_setup').default(false).notNull(),
   isDemo: boolean('is_demo').default(false).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -225,6 +226,7 @@ export const students = pgTable(
     index('idx_students_nis').on(table.nis),
     index('idx_students_nism').on(table.nism),
     index('idx_students_nisn').on(table.nisn),
+    index('idx_students_status_gender_class').on(table.status, table.gender, table.currentClassId),
   ]
 );
 
@@ -519,4 +521,24 @@ export const teacherActivationCodes = pgTable(
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [index('idx_teacher_activation_teacher').on(table.teacherId)]
+);
+
+// 25. system_backups — Snapshot cadangan JSON penuh (siap dipulihkan & diverifikasi SHA-256) sebelum penghapusan massal / ganti Excel
+export const systemBackups = pgTable(
+  'system_backups',
+  {
+    id: serial('id').primaryKey(),
+    backupType: text('backup_type').default('pre_bulk_delete').notNull(),
+    actorProfileId: integer('actor_profile_id').references(() => profiles.id, {
+      onDelete: 'set null',
+    }),
+    actorName: text('actor_name').notNull(),
+    schemaVersion: text('schema_version').default('1.3').notNull(),
+    checksum: text('checksum').notNull(),
+    countsJson: text('counts_json').default('{}').notNull(),
+    payloadJson: text('payload_json').notNull(),
+    note: text('note').default('').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('idx_system_backups_created_at').on(table.createdAt)]
 );

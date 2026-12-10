@@ -196,7 +196,8 @@ coreRouter.get('/public/teachers', async (_req, res) => {
   try {
     await ensureCoreSetup();
     const now = new Date();
-    const [activeTeachers, activeCodes] = await Promise.all([
+    const [appSettings, activeTeachers, activeCodes] = await Promise.all([
+      getAppSettings(),
       db
         .select({
           id: teachers.id,
@@ -204,6 +205,7 @@ coreRouter.get('/public/teachers', async (_req, res) => {
           title: teachers.title,
           teacherCode: teachers.teacherCode,
           profileId: teachers.profileId,
+          allowPinSetup: teachers.allowPinSetup,
         })
         .from(teachers)
         .where(eq(teachers.isActive, true))
@@ -218,6 +220,8 @@ coreRouter.get('/public/teachers', async (_req, res) => {
           )
         ),
     ]);
+
+    const activationOpen = appSettings.teacherPinActivationOpen !== false;
 
     const profIds = activeTeachers
       .map((t) => t.profileId)
@@ -245,18 +249,22 @@ coreRouter.get('/public/teachers', async (_req, res) => {
       })
       .map((t) => {
         const p = t.profileId ? profMap.get(t.profileId) : null;
+        const hasPin = Boolean(p?.passwordHash);
+        const allowPinSetup = Boolean(t.allowPinSetup);
         return {
           id: t.id,
           fullName: t.fullName,
           title: t.title || '',
           teacherCode: t.teacherCode || null,
-          hasPin: Boolean(p?.passwordHash),
+          hasPin,
           mustChangePin: Boolean(p?.mustChangePin),
+          allowPinSetup,
+          canCreatePin: !hasPin && (activationOpen || allowPinSetup),
           hasPendingActivationCode: pendingCodeTeacherIds.has(t.id),
         };
       });
 
-    res.json(items);
+    res.json({ teachers: items, activationOpen });
   } catch (error) {
     console.error('Public teacher picker error:', error);
     res.status(500).json({ error: 'Gagal memuat daftar guru.' });
@@ -356,14 +364,230 @@ coreRouter.post('/auth/login', async (req, res) => {
   }
 });
 
-// Teacher first-time activation & PIN creation (requires one-time activation code from Admin)
+// Teacher direct first-time 6-digit PIN setup (NO activation code / NO WhatsApp required)
+// Atomic SQL transaction prevents concurrent claim of the same teacher account!
+coreRouter.post('/auth/teacher/setup-pin', async (req, res) => {
+  try {
+    await ensureCoreSetup();
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const teacherId = Number(req.body?.teacherId || 0);
+    const pin = String(req.body?.pin || '').trim();
+    const confirmPin = String(req.body?.confirmPin || '').trim();
+    const rememberDevice = req.body?.rememberDevice !== false;
+
+    const rateKey = `tsetup:${clientIp}:${teacherId}`;
+    if (!checkLoginRateLimit(rateKey)) {
+      return res.status(429).json({
+        error: 'Terlalu banyak percobaan pembuatan PIN. Silakan tunggu 15 menit lalu coba lagi.',
+      });
+    }
+
+    if (!teacherId) {
+      return res.status(400).json({ error: 'Pilih nama guru terlebih dahulu.' });
+    }
+    if (!/^\d{6}$/.test(pin)) {
+      return res.status(400).json({ error: 'PIN guru wajib terdiri dari tepat 6 angka (0-9).' });
+    }
+    if (pin !== confirmPin) {
+      return res.status(400).json({ error: 'Konfirmasi PIN tidak sama. Periksa kembali.' });
+    }
+
+    const appSettings = await getAppSettings();
+    const activationOpen = appSettings.teacherPinActivationOpen !== false;
+    const now = new Date();
+    const hashedPin = hashPassword(pin);
+
+    let resultProfileId = 0;
+    let teacherFullName = '';
+
+    try {
+      await db.transaction(async (tx) => {
+        // Row-level lock on teacher prevents concurrent race condition
+        const lockedRes = await tx.execute(
+          sql`SELECT id, profile_id, full_name, title, username, email, phone, is_active, allow_pin_setup
+              FROM teachers WHERE id = ${teacherId} FOR UPDATE`
+        );
+        const tRow = lockedRes.rows[0] as
+          | {
+              id: number;
+              profile_id: number | null;
+              full_name: string;
+              title: string | null;
+              username: string | null;
+              email: string | null;
+              phone: string | null;
+              is_active: boolean;
+              allow_pin_setup: boolean;
+            }
+          | undefined;
+
+        if (!tRow || !tRow.is_active) {
+          throw new Error('TEACHER_INACTIVE');
+        }
+
+        teacherFullName = tRow.full_name;
+        let profileId = tRow.profile_id;
+
+        if (profileId) {
+          const preCheck = (
+            await tx
+              .select({ isActive: profiles.isActive, passwordHash: profiles.passwordHash })
+              .from(profiles)
+              .where(eq(profiles.id, profileId))
+              .limit(1)
+          )[0];
+          if (!preCheck || !preCheck.isActive) {
+            throw new Error('TEACHER_INACTIVE');
+          }
+          if (preCheck.passwordHash) {
+            throw new Error('ALREADY_HAS_PIN');
+          }
+        }
+
+        if (!activationOpen && !tRow.allow_pin_setup) {
+          throw new Error('ACTIVATION_CLOSED');
+        }
+
+        if (!profileId) {
+          const createdProf = (
+            await tx
+              .insert(profiles)
+              .values({
+                username: tRow.username || `guru_${tRow.id}_${Date.now().toString(36)}`,
+                email: tRow.email || null,
+                passwordHash: hashedPin,
+                fullName: `${tRow.full_name}${tRow.title ? ', ' + tRow.title : ''}`,
+                phone: tRow.phone || null,
+                isActive: true,
+                mustChangePin: false,
+                pinSetAt: now,
+                activatedAt: now,
+                lastLoginAt: now,
+                isDemo: false,
+              })
+              .returning()
+          )[0];
+          profileId = createdProf.id;
+          await tx
+            .update(teachers)
+            .set({ profileId, username: createdProf.username, allowPinSetup: false, updatedAt: now })
+            .where(eq(teachers.id, tRow.id));
+        } else {
+          // Atomic conditional update: ONLY succeeds if password_hash IS NULL and profile is active
+          const updatedProf = await tx
+            .update(profiles)
+            .set({
+              passwordHash: hashedPin,
+              isActive: true,
+              mustChangePin: false,
+              pinSetAt: now,
+              activatedAt: now,
+              lastLoginAt: now,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(profiles.id, profileId),
+                eq(profiles.isActive, true),
+                isNull(profiles.passwordHash)
+              )
+            )
+            .returning({ id: profiles.id });
+
+          if (updatedProf.length === 0) {
+            const checkProf = (
+              await tx
+                .select({ isActive: profiles.isActive, passwordHash: profiles.passwordHash })
+                .from(profiles)
+                .where(eq(profiles.id, profileId))
+                .limit(1)
+            )[0];
+            if (!checkProf || !checkProf.isActive) {
+              throw new Error('TEACHER_INACTIVE');
+            }
+            throw new Error('ALREADY_HAS_PIN');
+          }
+
+          await tx
+            .update(teachers)
+            .set({ allowPinSetup: false, updatedAt: now })
+            .where(eq(teachers.id, tRow.id));
+        }
+
+        await tx
+          .insert(userRoles)
+          .values({ profileId, role: 'teacher' })
+          .onConflictDoNothing();
+
+        resultProfileId = profileId;
+      });
+    } catch (txErr) {
+      const code = txErr instanceof Error ? txErr.message : '';
+      if (code === 'TEACHER_INACTIVE') {
+        recordFailedLogin(rateKey);
+        return res.status(403).json({
+          error: 'Akun guru tidak ditemukan atau sudah dinonaktifkan. Hubungi Admin pondok.',
+        });
+      }
+      if (code === 'ACTIVATION_CLOSED') {
+        return res.status(403).json({
+          error: 'Masa pembuatan PIN guru sedang ditutup oleh Admin. Hubungi Admin untuk membukanya.',
+        });
+      }
+      if (code === 'ALREADY_HAS_PIN') {
+        recordFailedLogin(rateKey);
+        return res.status(409).json({
+          error: 'Akun guru ini sudah memiliki PIN. Silakan masuk dengan PIN Anda atau hubungi Admin jika lupa PIN.',
+        });
+      }
+      throw txErr;
+    }
+
+    await revokeAllProfileSessions(resultProfileId);
+    clearFailedLogin(rateKey);
+
+    const session = await buildUserSession(resultProfileId);
+    if (!session) {
+      return res.status(403).json({ error: 'Gagal memuat sesi guru setelah membuat PIN.' });
+    }
+
+    const srvSess = await createServerSession({
+      profileId: resultProfileId,
+      roleScope: 'teacher',
+      rememberDevice,
+      userAgent: req.headers['user-agent'] || '',
+      durationDays: appSettings.sessionDurationDays || 30,
+    });
+    setSessionCookie(res, srvSess.token, {
+      rememberDevice: srvSess.rememberDevice,
+      maxAgeSeconds: srvSess.maxAgeSeconds,
+    });
+
+    await writeAuditLog({
+      session,
+      activeRole: 'teacher',
+      action: 'TEACHER_ACTIVATE_PIN',
+      entityType: 'teacher',
+      entityId: teacherId,
+      summary: `Guru ${teacherFullName} berhasil membuat PIN pribadi 6 angka dan mengaktifkan akun`,
+    });
+    await broadcastEvent('data:changed', { entity: 'teacher' });
+
+    res.json({ token: srvSess.token, session });
+  } catch (error) {
+    console.error('Teacher direct PIN setup error:', error);
+    res.status(500).json({ error: 'Gagal menyimpan PIN guru.' });
+  }
+});
+
+// Legacy endpoint kept compatible for older clients (delegates cleanly when no activation code required)
 coreRouter.post('/auth/teacher/activate', async (req, res) => {
   try {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const teacherId = Number(req.body?.teacherId || 0);
     const activationCode = String(req.body?.activationCode || '').trim();
-    const pin = String(req.body?.pin || '');
-    const confirmPin = String(req.body?.confirmPin || '');
+    const pin = String(req.body?.pin || '').trim();
+    const confirmPin = String(req.body?.confirmPin || '').trim();
     const rememberDevice = req.body?.rememberDevice !== false;
 
     const rateKey = `tact:${clientIp}:${teacherId}`;
@@ -374,11 +598,8 @@ coreRouter.post('/auth/teacher/activate', async (req, res) => {
     }
 
     if (!teacherId) return res.status(400).json({ error: 'Pilih nama guru terlebih dahulu.' });
-    if (!activationCode) {
-      return res.status(400).json({ error: 'Kode aktivasi dari Admin wajib dimasukkan.' });
-    }
-    if (pin.length < 6) {
-      return res.status(400).json({ error: 'PIN / sandi pribadi minimal 6 digit atau 6 karakter.' });
+    if (!/^\d{6}$/.test(pin) && pin.length < 6) {
+      return res.status(400).json({ error: 'PIN pribadi wajib terdiri dari 6 angka.' });
     }
     if (pin !== confirmPin) {
       return res.status(400).json({ error: 'Konfirmasi PIN tidak sama.' });
@@ -389,30 +610,41 @@ coreRouter.post('/auth/teacher/activate', async (req, res) => {
       return res.status(403).json({ error: 'Data guru tidak ditemukan atau sudah dinonaktifkan.' });
     }
 
-    const hashedInput = hashActivationCode(activationCode);
     const now = new Date();
-    const codeRows = await db
-      .select()
-      .from(teacherActivationCodes)
-      .where(
-        and(
-          eq(teacherActivationCodes.teacherId, teacher.id),
-          eq(teacherActivationCodes.codeHash, hashedInput),
-          isNull(teacherActivationCodes.usedAt),
-          gt(teacherActivationCodes.expiresAt, now)
+    if (activationCode) {
+      const hashedInput = hashActivationCode(activationCode);
+      const codeRows = await db
+        .select()
+        .from(teacherActivationCodes)
+        .where(
+          and(
+            eq(teacherActivationCodes.teacherId, teacher.id),
+            eq(teacherActivationCodes.codeHash, hashedInput),
+            isNull(teacherActivationCodes.usedAt),
+            gt(teacherActivationCodes.expiresAt, now)
+          )
         )
-      )
-      .limit(1);
-
-    const matchedCode = codeRows[0];
-    if (!matchedCode) {
-      recordFailedLogin(rateKey);
-      return res.status(401).json({
-        error: 'Kode aktivasi tidak valid, sudah dipakai, atau kedaluwarsa. Minta kode baru ke Admin.',
-      });
+        .limit(1);
+      const matchedCode = codeRows[0];
+      if (!matchedCode) {
+        recordFailedLogin(rateKey);
+        return res.status(401).json({
+          error: 'Kode aktivasi tidak valid, sudah dipakai, atau kedaluwarsa.',
+        });
+      }
+      await db
+        .update(teacherActivationCodes)
+        .set({ usedAt: now })
+        .where(eq(teacherActivationCodes.id, matchedCode.id));
+    } else {
+      const appSettings = await getAppSettings();
+      if (appSettings.teacherPinActivationOpen === false && !teacher.allowPinSetup) {
+        return res.status(403).json({
+          error: 'Masa pembuatan PIN guru sedang ditutup oleh Admin.',
+        });
+      }
     }
 
-    // Ensure profile exists for this teacher
     let profileId = teacher.profileId;
     if (!profileId) {
       const createdProf = (
@@ -436,14 +668,14 @@ coreRouter.post('/auth/teacher/activate', async (req, res) => {
       profileId = createdProf.id;
       await db
         .update(teachers)
-        .set({ profileId, username: createdProf.username, updatedAt: now })
+        .set({ profileId, username: createdProf.username, allowPinSetup: false, updatedAt: now })
         .where(eq(teachers.id, teacher.id));
       await db
         .insert(userRoles)
         .values({ profileId, role: 'teacher' })
         .onConflictDoNothing();
     } else {
-      await db
+      const updated = await db
         .update(profiles)
         .set({
           passwordHash: hashPassword(pin),
@@ -454,22 +686,24 @@ coreRouter.post('/auth/teacher/activate', async (req, res) => {
           lastLoginAt: now,
           updatedAt: now,
         })
-        .where(eq(profiles.id, profileId));
+        .where(and(eq(profiles.id, profileId), isNull(profiles.passwordHash)))
+        .returning({ id: profiles.id });
+      if (updated.length === 0) {
+        return res.status(409).json({
+          error: 'Akun guru ini sudah memiliki PIN. Gunakan PIN Anda atau hubungi Admin jika lupa PIN.',
+        });
+      }
+      await db
+        .update(teachers)
+        .set({ allowPinSetup: false, updatedAt: now })
+        .where(eq(teachers.id, teacher.id));
       await db
         .insert(userRoles)
         .values({ profileId, role: 'teacher' })
         .onConflictDoNothing();
     }
 
-    // Mark activation code as used (single-use)
-    await db
-      .update(teacherActivationCodes)
-      .set({ usedAt: now })
-      .where(eq(teacherActivationCodes.id, matchedCode.id));
-
-    // Revoke any stale sessions before issuing fresh one
     await revokeAllProfileSessions(profileId);
-
     clearFailedLogin(rateKey);
     const session = await buildUserSession(profileId);
     if (!session) {
@@ -510,7 +744,7 @@ coreRouter.post('/auth/teacher/login', async (req, res) => {
   try {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const teacherId = Number(req.body?.teacherId || 0);
-    const pin = String(req.body?.pin || '');
+    const pin = String(req.body?.pin || '').trim();
     const rememberDevice = req.body?.rememberDevice !== false;
 
     const rateKey = `tlogin:${clientIp}:${teacherId}`;
@@ -538,8 +772,9 @@ coreRouter.post('/auth/teacher/login', async (req, res) => {
     }
     if (!prof.passwordHash) {
       return res.status(400).json({
+        needsPinSetup: true,
         needsActivation: true,
-        error: 'Anda belum membuat PIN pribadi. Masukkan Kode Aktivasi dari Admin terlebih dahulu.',
+        error: 'Anda belum membuat PIN. Silakan buat PIN 6 angka terlebih dahulu.',
       });
     }
 
@@ -579,15 +814,16 @@ coreRouter.post('/auth/teacher/login', async (req, res) => {
   }
 });
 
-// Teacher change PIN (including mandatory change after temporary PIN set by Admin)
+// Teacher change PIN (supports both voluntary change with oldPin/currentPin and forced change after temporary PIN)
 coreRouter.post('/auth/teacher/change-pin', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const currentPin = String(req.body?.currentPin || '');
-    const newPin = String(req.body?.newPin || '');
-    const confirmPin = String(req.body?.confirmPin || '');
+    const currentPin = String(req.body?.currentPin ?? req.body?.oldPin ?? '').trim();
+    const newPin = String(req.body?.newPin || '').trim();
+    const confirmPin =
+      req.body?.confirmPin !== undefined ? String(req.body.confirmPin).trim() : newPin;
 
-    if (newPin.length < 6) {
-      return res.status(400).json({ error: 'PIN baru minimal 6 digit atau 6 karakter.' });
+    if (!/^\d{6}$/.test(newPin)) {
+      return res.status(400).json({ error: 'PIN baru wajib terdiri dari tepat 6 angka (0-9).' });
     }
     if (newPin !== confirmPin) {
       return res.status(400).json({ error: 'Konfirmasi PIN baru tidak sama.' });
@@ -598,7 +834,7 @@ coreRouter.post('/auth/teacher/change-pin', requireAuth, async (req: AuthRequest
     )[0];
     if (!prof) return res.status(404).json({ error: 'Profil tidak ditemukan.' });
 
-    if (prof.passwordHash && !verifyPassword(currentPin, prof.passwordHash)) {
+    if (!prof.mustChangePin && prof.passwordHash && !verifyPassword(currentPin, prof.passwordHash)) {
       return res.status(400).json({ error: 'PIN saat ini tidak sesuai.' });
     }
 
@@ -1261,6 +1497,56 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
     const maleStudents = visibleStudents.filter((s) => (s.gender || 'L') !== 'P').length;
     const femaleStudents = visibleStudents.filter((s) => s.gender === 'P').length;
 
+    let teacherPinStatus: DashboardDataDTO['teacherPinStatus'] = undefined;
+    if (isAdmin) {
+      const [appSettings, teacherProfiles] = await Promise.all([
+        getAppSettings(),
+        allTeachers.length > 0
+          ? db
+              .select({
+                id: profiles.id,
+                passwordHash: profiles.passwordHash,
+                activatedAt: profiles.activatedAt,
+              })
+              .from(profiles)
+              .where(
+                inArray(
+                  profiles.id,
+                  allTeachers
+                    .map((t) => t.profileId)
+                    .filter((pid): pid is number => pid !== null)
+                )
+              )
+          : Promise.resolve([]),
+      ]);
+      const pMap = new Map(teacherProfiles.map((p) => [p.id, p]));
+      const fourteenDaysAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
+      let activatedTeachers = 0;
+      const recentActivations: Array<{ teacherId: number; fullName: string; activatedAt: string }> =
+        [];
+      for (const t of allTeachers) {
+        const prof = t.profileId ? pMap.get(t.profileId) : null;
+        if (prof?.passwordHash) {
+          activatedTeachers++;
+          if (prof.activatedAt && prof.activatedAt.getTime() >= fourteenDaysAgo) {
+            recentActivations.push({
+              teacherId: t.id,
+              fullName: t.fullName,
+              activatedAt: prof.activatedAt.toISOString(),
+            });
+          }
+        }
+      }
+      recentActivations.sort((a, b) => b.activatedAt.localeCompare(a.activatedAt));
+      teacherPinStatus = {
+        activationOpen: appSettings.teacherPinActivationOpen !== false,
+        totalActiveTeachers: allTeachers.length,
+        activatedTeachers,
+        pendingPinTeachers: Math.max(0, allTeachers.length - activatedTeachers),
+        recentActivations: recentActivations.slice(0, 8),
+      };
+    }
+
     const payload: DashboardDataDTO = {
       activeYear,
       activeSemester: activeSemester
@@ -1293,6 +1579,7 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
       incompleteTeachers,
       incompleteStudents: incompleteStudents.slice(0, 30),
       hasDemoData: false,
+      teacherPinStatus,
     };
 
     res.json(payload);
@@ -1311,14 +1598,21 @@ coreRouter.get('/students', requireAuth, async (req: AuthRequest, res) => {
     const status = String(req.query.status || 'all');
     const session = req.session!;
 
-    const [allStudents, allClasses, gradeStuRows] = await Promise.all([
+    const [allStudents, allClasses, gradeStuRows, reportStuRows] = await Promise.all([
       db.select().from(students).orderBy(asc(students.fullName)),
       db.select().from(classes),
       db.select({ studentId: grades.studentId }).from(grades),
+      db.select({ studentId: reportCards.studentId, isLocked: reportCards.isLocked }).from(reportCards),
     ]);
 
     const classMap = new Map(allClasses.map((c) => [c.id, c]));
-    const historySet = new Set(gradeStuRows.map((g) => g.studentId));
+    const historySet = new Set<number>([
+      ...gradeStuRows.map((g) => g.studentId),
+      ...reportStuRows.map((r) => r.studentId),
+    ]);
+    const finalizedSet = new Set<number>(
+      reportStuRows.filter((r) => r.isLocked).map((r) => r.studentId)
+    );
 
     let allowedClassIds: Set<number> | null = null;
     if (!isSessionAdmin(session)) {
@@ -1360,6 +1654,7 @@ coreRouter.get('/students', requireAuth, async (req: AuthRequest, res) => {
         gender: (s.gender === 'P' ? 'P' : 'L') as 'L' | 'P',
         currentClassName: s.currentClassId ? classMap.get(s.currentClassId)?.name || null : null,
         hasAcademicHistory: historySet.has(s.id),
+        hasFinalizedReport: finalizedSet.has(s.id),
       }))
     );
   } catch (error) {
@@ -1887,28 +2182,116 @@ coreRouter.post('/students/import', requireAuth, requireRole(['admin']), async (
 });
 
 // ================= TEACHERS & PIN/ACTIVATION MANAGEMENT =================
+coreRouter.get('/teachers/activation-window', requireAuth, requireRole(['admin']), async (_req, res) => {
+  try {
+    const appSettings = await getAppSettings();
+    res.json({ activationOpen: appSettings.teacherPinActivationOpen !== false });
+  } catch (error) {
+    console.error('Get activation window error:', error);
+    res.status(500).json({ error: 'Gagal memuat status masa pembuatan PIN guru.' });
+  }
+});
+
+coreRouter.put('/teachers/activation-window', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  try {
+    const rawOpen = req.body?.activationOpen ?? req.body?.open;
+    const activationOpen = Boolean(rawOpen);
+    await setSettingMeta('teacherPinActivationOpen', activationOpen, req.session!.profileId);
+    await writeAuditLog({
+      session: req.session!,
+      activeRole: req.activeRole,
+      action: 'TOGGLE_TEACHER_ACTIVATION_WINDOW',
+      entityType: 'system',
+      summary: activationOpen
+        ? 'Admin membuka masa pembuatan PIN guru secara global'
+        : 'Admin menutup masa pembuatan PIN guru secara global',
+    });
+    await broadcastEvent('data:changed', { entity: 'teacher' });
+    res.json({
+      ok: true,
+      activationOpen,
+      message: activationOpen
+        ? 'Masa pembuatan PIN guru DIBUKA. Guru yang belum memiliki PIN dapat langsung membuat PIN 6 angka.'
+        : 'Masa pembuatan PIN guru DITUTUP. Hanya guru dengan izin khusus atau yang direset PIN-nya yang dapat membuat PIN.',
+    });
+  } catch (error) {
+    console.error('Toggle activation window error:', error);
+    res.status(500).json({ error: 'Gagal mengubah status masa pembuatan PIN guru.' });
+  }
+});
+
+coreRouter.post('/teachers/:id/allow-pin-setup', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  try {
+    const teacherId = Number(req.params.id);
+    const rawAllow = req.body?.allowPinSetup ?? req.body?.allow;
+    const allowPinSetup = rawAllow !== false;
+    const teacher = (await db.select().from(teachers).where(eq(teachers.id, teacherId)).limit(1))[0];
+    if (!teacher) return res.status(404).json({ error: 'Data guru tidak ditemukan.' });
+
+    await db
+      .update(teachers)
+      .set({ allowPinSetup, updatedAt: new Date() })
+      .where(eq(teachers.id, teacherId));
+
+    await writeAuditLog({
+      session: req.session!,
+      activeRole: req.activeRole,
+      action: 'TOGGLE_TEACHER_ALLOW_PIN_SETUP',
+      entityType: 'teacher',
+      entityId: teacherId,
+      summary: allowPinSetup
+        ? `Admin membuka izin pembuatan PIN khusus untuk guru ${teacher.fullName}`
+        : `Admin menutup izin pembuatan PIN khusus untuk guru ${teacher.fullName}`,
+    });
+    await broadcastEvent('data:changed', { entity: 'teacher' });
+    res.json({
+      ok: true,
+      allowPinSetup,
+      message: allowPinSetup
+        ? `Pembuatan PIN untuk ${teacher.fullName} telah dibuka.`
+        : `Izin pembuatan PIN khusus untuk ${teacher.fullName} ditutup.`,
+    });
+  } catch (error) {
+    console.error('Toggle teacher allowPinSetup error:', error);
+    res.status(500).json({ error: 'Gagal memperbarui izin pembuatan PIN guru.' });
+  }
+});
+
 coreRouter.get('/teachers', requireAuth, requireRole(['admin']), async (_req, res) => {
   try {
     const now = new Date();
-    const [tRows, profRows, roleRows, taRows, haRows, clsRows, subjRows, codeRows, sessRows] =
-      await Promise.all([
-        db.select().from(teachers).orderBy(asc(teachers.fullName)),
-        db.select().from(profiles),
-        db.select().from(userRoles),
-        db.select().from(teacherAssignments),
-        db.select().from(homeroomAssignments),
-        db.select().from(classes),
-        db.select().from(subjects),
-        db
-          .select()
-          .from(teacherActivationCodes)
-          .where(and(isNull(teacherActivationCodes.usedAt), gt(teacherActivationCodes.expiresAt, now)))
-          .orderBy(desc(teacherActivationCodes.createdAt)),
-        db
-          .select({ profileId: userSessions.profileId })
-          .from(userSessions)
-          .where(and(isNull(userSessions.revokedAt), gt(userSessions.expiresAt, now))),
-      ]);
+    const [
+      tRows,
+      profRows,
+      roleRows,
+      taRows,
+      haRows,
+      clsRows,
+      subjRows,
+      codeRows,
+      sessRows,
+      gradeAuthors,
+    ] = await Promise.all([
+      db.select().from(teachers).orderBy(asc(teachers.fullName)),
+      db.select().from(profiles),
+      db.select().from(userRoles),
+      db.select().from(teacherAssignments),
+      db.select().from(homeroomAssignments),
+      db.select().from(classes),
+      db.select().from(subjects),
+      db
+        .select()
+        .from(teacherActivationCodes)
+        .where(and(isNull(teacherActivationCodes.usedAt), gt(teacherActivationCodes.expiresAt, now)))
+        .orderBy(desc(teacherActivationCodes.createdAt)),
+      db
+        .select({ profileId: userSessions.profileId })
+        .from(userSessions)
+        .where(and(isNull(userSessions.revokedAt), gt(userSessions.expiresAt, now))),
+      db
+        .select({ enteredById: grades.enteredById, updatedById: grades.updatedById })
+        .from(grades),
+    ]);
 
     const profMap = new Map(profRows.map((p) => [p.id, p]));
     const clsMap = new Map(clsRows.map((c) => [c.id, c]));
@@ -1922,6 +2305,11 @@ coreRouter.get('/teachers', requireAuth, requireRole(['admin']), async (_req, re
     for (const s of sessRows) {
       sessCountByProfile.set(s.profileId, (sessCountByProfile.get(s.profileId) || 0) + 1);
     }
+    const gradeProfileIds = new Set<number>();
+    for (const g of gradeAuthors) {
+      if (g.enteredById) gradeProfileIds.add(g.enteredById);
+      if (g.updatedById) gradeProfileIds.add(g.updatedById);
+    }
 
     res.json(
       tRows.map((t) => {
@@ -1933,11 +2321,16 @@ coreRouter.get('/teachers', requireAuth, requireRole(['admin']), async (_req, re
           accountStatus = 'dinonaktifkan';
         } else if (hasPin) {
           accountStatus = 'aktif';
-        } else if (activeCode) {
-          accountStatus = 'belum_membuat_pin';
         } else {
-          accountStatus = 'belum_aktivasi';
+          accountStatus = 'belum_membuat_pin';
         }
+
+        const myAssignments = taRows.filter((a) => a.teacherId === t.id);
+        const myHomerooms = haRows.filter((h) => h.teacherId === t.id);
+        const hasAcademicHistory =
+          myAssignments.length > 0 ||
+          myHomerooms.length > 0 ||
+          Boolean(t.profileId && gradeProfileIds.has(t.profileId));
 
         return {
           ...t,
@@ -1945,6 +2338,7 @@ coreRouter.get('/teachers', requireAuth, requireRole(['admin']), async (_req, re
           title: t.title || '',
           phone: t.phone || '',
           email: t.email || '',
+          allowPinSetup: Boolean(t.allowPinSetup),
           roles: t.profileId
             ? (roleRows.filter((r) => r.profileId === t.profileId).map((r) => r.role) as RoleType[])
             : ['teacher' as RoleType],
@@ -1957,30 +2351,27 @@ coreRouter.get('/teachers', requireAuth, requireRole(['admin']), async (_req, re
           activeActivationCodeExpiry: activeCode ? activeCode.expiresAt.toISOString() : null,
           activeActivationCodeHint: activeCode ? activeCode.codeHint : null,
           activeSessionCount: t.profileId ? sessCountByProfile.get(t.profileId) || 0 : 0,
-          assignments: taRows
-            .filter((a) => a.teacherId === t.id)
-            .map((a) => {
-              const cls = clsMap.get(a.classId);
-              return {
-                id: a.id,
-                classId: a.classId,
-                className: cls?.name || '-',
-                genderGroup: (cls?.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
-                subjectId: a.subjectId,
-                subjectName: subjMap.get(a.subjectId) || '-',
-              };
-            }),
-          homeroomClasses: haRows
-            .filter((h) => h.teacherId === t.id)
-            .map((h) => {
-              const cls = clsMap.get(h.classId);
-              return {
-                id: h.id,
-                classId: h.classId,
-                className: cls?.name || '-',
-                genderGroup: (cls?.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
-              };
-            }),
+          hasAcademicHistory,
+          assignments: myAssignments.map((a) => {
+            const cls = clsMap.get(a.classId);
+            return {
+              id: a.id,
+              classId: a.classId,
+              className: cls?.name || '-',
+              genderGroup: (cls?.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+              subjectId: a.subjectId,
+              subjectName: subjMap.get(a.subjectId) || '-',
+            };
+          }),
+          homeroomClasses: myHomerooms.map((h) => {
+            const cls = clsMap.get(h.classId);
+            return {
+              id: h.id,
+              classId: h.classId,
+              className: cls?.name || '-',
+              genderGroup: (cls?.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+            };
+          }),
         };
       })
     );
@@ -2045,24 +2436,11 @@ coreRouter.post('/teachers', requireAuth, requireRole(['admin']), async (req: Au
           email: String(b.email || '').trim().toLowerCase(),
           username: prof.username,
           isActive: b.isActive !== false,
+          allowPinSetup: !tempPin,
           isDemo: false,
         })
         .returning()
     )[0];
-
-    // Optionally generate initial one-time activation code right away if no tempPin
-    let activationCode: string | null = null;
-    if (!tempPin && b.generateActivationCode !== false) {
-      activationCode = generateActivationCode();
-      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-      await db.insert(teacherActivationCodes).values({
-        teacherId: created.id,
-        codeHash: hashActivationCode(activationCode),
-        codeHint: `***${activationCode.slice(-3)}`,
-        expiresAt,
-        createdById: req.session!.profileId,
-      });
-    }
 
     await writeAuditLog({
       session: req.session!,
@@ -2073,7 +2451,7 @@ coreRouter.post('/teachers', requireAuth, requireRole(['admin']), async (req: Au
       summary: `Menambahkan guru baru: ${created.fullName} (${teacherCode})`,
     });
     broadcastEvent('data:changed', { entity: 'teacher' });
-    res.status(201).json({ ...created, activationCode });
+    res.status(201).json({ ...created });
   } catch (error) {
     console.error('Create teacher error:', error);
     res.status(500).json({ error: 'Gagal menambahkan data guru.' });
@@ -2256,7 +2634,7 @@ coreRouter.post('/teachers/activation-codes/bulk', requireAuth, requireRole(['ad
   }
 });
 
-// Reset teacher PIN (clears PIN, revokes all active sessions, and issues fresh one-time activation code)
+// Reset teacher PIN (clears PIN, revokes all active sessions immediately, and re-opens direct 6-digit PIN creation for this teacher)
 coreRouter.post('/teachers/:id/reset-pin', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
   try {
     const teacherId = Number(req.params.id);
@@ -2277,20 +2655,10 @@ coreRouter.post('/teachers/:id/reset-pin', requireAuth, requireRole(['admin']), 
       await revokeAllProfileSessions(teacher.profileId);
     }
 
-    // Generate a fresh activation code so teacher can immediately set a new PIN
     await db
-      .update(teacherActivationCodes)
-      .set({ usedAt: now })
-      .where(and(eq(teacherActivationCodes.teacherId, teacherId), isNull(teacherActivationCodes.usedAt)));
-    const code = generateActivationCode();
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    await db.insert(teacherActivationCodes).values({
-      teacherId,
-      codeHash: hashActivationCode(code),
-      codeHint: `***${code.slice(-3)}`,
-      expiresAt,
-      createdById: req.session!.profileId,
-    });
+      .update(teachers)
+      .set({ allowPinSetup: true, updatedAt: now })
+      .where(eq(teachers.id, teacherId));
 
     await writeAuditLog({
       session: req.session!,
@@ -2298,14 +2666,12 @@ coreRouter.post('/teachers/:id/reset-pin', requireAuth, requireRole(['admin']), 
       action: 'RESET_TEACHER_PIN',
       entityType: 'teacher',
       entityId: teacherId,
-      summary: `Admin mereset PIN guru ${teacher.fullName}, mencabut semua sesi perangkat, dan membuat kode aktivasi baru`,
+      summary: `Admin mereset PIN guru ${teacher.fullName}, mencabut semua sesi perangkat, dan membuka kembali pembuatan PIN langsung`,
     });
-    broadcastEvent('data:changed', { entity: 'teacher' });
+    await broadcastEvent('data:changed', { entity: 'teacher' });
     res.json({
       ok: true,
-      code,
-      expiresAt: expiresAt.toISOString(),
-      message: 'PIN berhasil direset dan semua sesi perangkat guru telah dikeluarkan.',
+      message: `PIN ${teacher.fullName} berhasil direset dan seluruh perangkat telah dikeluarkan. Guru dapat langsung membuat PIN 6 angka baru.`,
     });
   } catch (error) {
     console.error('Reset teacher PIN error:', error);

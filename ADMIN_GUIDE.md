@@ -1,82 +1,65 @@
-# Panduan Operasional Admin Pondok — E-RAPOR PQPS v1.2.0
+# Panduan Operasional Admin Pondok — E-RAPOR PQPS v1.3.0
 
-Panduan langkah demi langkah bagi Admin / Operator **Pondok Qur'an Para Sahabat** dalam menjalankan E-RAPOR PQPS dari awal hingga cetak rapor.
-
----
-
-## 1. Login Admin
-
-1. Buka alamat aplikasi E-RAPOR PQPS di browser HP atau laptop.
-2. Pada halaman awal, klik tombol **Masuk sebagai Admin**.
-3. Masukkan **Email Resmi** (atau username) dan **Kata Sandi** Administrator Pondok, lalu klik **Masuk sebagai Admin**.
-4. Demi keamanan, Anda dapat mengganti email login atau kata sandi kapan saja melalui menu **Pengaturan → Pengaturan Akun**.
-5. Setelah akun Administrator awal aktif, hapus variabel lingkungan `INITIAL_ADMIN_PASSWORD` dari pengaturan server/Vercel jika sudah tidak dibutuhkan.
+Panduan praktis bagi Admin / Operator **Pondok Qur'an Para Sahabat** dalam mengelola akun guru, data santri massal, impor Excel 3 mode, instalasi aplikasi (PWA), dan cetak rapor F4.
 
 ---
 
-## 2. Langkah Awal (Saat Database Masih Baru)
+## 1. Login Administrator
 
-Di menu **Beranda**, tersedia panduan **Mulai Cepat 7 Langkah**. Urutan yang disarankan:
-
-1. **Siapkan Tahun Ajaran & Semester Aktif**  
-   Buka menu **Kelas & Mapel** → tab **Tahun Ajaran & Semester** → buat Tahun Ajaran (misal `2025/2026`), lalu aktifkan Semester 1 (Ganjil) atau Semester 2 (Genap) dan atur tanggal rapor.
-2. **Unduh Template & Impor Data Santri**  
-   Buka menu **Data Santri** → klik **Unduh Template Excel** (`TEMPLATE_DATA_SANTRI_PQPS.xlsx`).
-   - Isi kolom wajib: **NIS**, **Nama Lengkap**, **Jenis Kelamin** (`L` untuk Laki-laki, `P` untuk Perempuan), dan **Kelas**.
-   - Kolom **NIS** otomatis berformat Teks agar angka nol di depan (misal `00125`) atau NIS panjang tidak berubah.
-   - Klik **Impor Excel** → pilih file → periksa pratinjau & pilih mode duplikat (`Lewati` atau `Perbarui`).
-   - **Kelas otomatis terbentuk** terpisah antara **SANTRI LAKI-LAKI** dan **SANTRI PEREMPUAN**, dan seluruh mata pelajaran aktif otomatis terpasang ke kelas tersebut.
-3. **Unduh Template & Impor Data Guru**  
-   Buka menu **Data Guru** → klik **Unduh Template Guru** (`TEMPLATE_DATA_GURU_PQPS.xlsx`) → isi nama, jenis kelamin, dan WhatsApp (opsional) → klik **Impor Excel Guru**.
-   - **Guru tidak perlu email maupun password** saat diimpor.
-   - Impor ulang data guru **tidak akan mereset PIN** guru yang sudah aktif.
-4. **Atur Penugasan Mengajar & Wali Kelas**  
-   Di menu **Data Guru** (atau menu **Kelas & Mapel**):
-   - Anda dapat mengunduh `TEMPLATE_PENUGASAN_GURU_PQPS.xlsx` dan mengimpornya, atau mengatur langsung Wali Kelas dan Guru Mapel pada masing-masing kelas.
-   - Guru yang ditetapkan sebagai Wali Kelas akan otomatis mendapat akses ranking, catatan wali kelas, kenaikan kelas, finalisasi, dan cetak rapor di kelas perwaliannya.
-5. **Buat & Bagikan Kode Aktivasi Guru**  
-   Buka menu **Data Guru**:
-   - Klik **Buat Kode Aktivasi Massal** (untuk semua guru yang belum aktif) atau klik **Kode Aktivasi** pada masing-masing guru.
-   - Klik tombol **Salin Pesan WA** dan kirim ke ustadz/ustadzah terkait agar mereka dapat langsung membuat PIN pribadi sendiri.
+1. Buka `https://erapor.pqparasahabat.my.id` di browser HP atau laptop.
+2. Pilih tab **Masuk sebagai Admin**, masukkan email dan kata sandi Administrator, lalu klik **Masuk sebagai Admin**.
+3. Ubah nama, email login, atau kata sandi kapan saja melalui **Pengaturan → Pengaturan Akun**.
+4. Tambah Admin baru untuk regenerasi pengurus melalui **Pengaturan → Pengaturan Lanjutan → Kelola Admin** (Admin aktif terakhir selalu dilindungi agar tidak dapat dihapus).
 
 ---
 
-## 3. Mengelola Akun & PIN Guru
+## 2. Login Guru Langsung Tanpa Kode Aktivasi (Baru di v1.3.0)
 
-Di menu **Data Guru**, setiap ustadz/ustadzah memiliki status akun:
-- **Belum Aktivasi**: belum membuat PIN. Berikan Kode Aktivasi sekali pakai.
-- **Aktif**: sudah membuat PIN pribadi dan dapat langsung login.
-- **Perlu Ganti PIN**: sedang menggunakan PIN Sementara dari Admin.
-- **Nonaktif**: akun dibekukan dan langsung diblokir dari sistem.
-
-Tindakan cepat Admin untuk Guru:
-- **Lupa PIN → Buat PIN Sementara**: buat PIN sementara yang langsung memaksa guru membuat PIN pribadi baru saat masuk.
-- **Reset PIN**: menghapus PIN lama dan menghasilkan kode aktivasi baru.
-- **Cabut Sesi Perangkat**: mengeluarkan akun guru seketika dari HP/laptop yang hilang atau berganti perangkat.
+Guru tidak lagi memerlukan email maupun kode aktivasi WhatsApp:
+1. Pastikan **Masa Pembuatan PIN Guru** dalam keadaan **SEDANG DIBUKA** di menu **Data Guru** (kotak hijau di bagian atas).
+2. Guru membuka aplikasi → pilih tab **Masuk sebagai Guru** → pilih namanya dari daftar.
+3. Jika guru belum memiliki PIN, aplikasi langsung menampilkan form **Buat PIN 6 Angka Pribadi** (6 digit angka) + konfirmasi PIN.
+4. Centang **Ingat Perangkat Saya** (aktif otomatis) agar guru tidak perlu memasukkan PIN berulang kali di HP/laptop pribadinya.
+5. Setelah seluruh ustadz/ustadzah selesai membuat PIN, Admin disarankan menekan tombol **Tutup Masa Pembuatan PIN** di menu **Data Guru** demi keamanan tambahan.
+6. Bila ada 1 guru baru menyusul saat masa pembuatan PIN sedang ditutup, Admin cukup klik tombol **Buka Izin PIN** khusus pada baris guru tersebut.
+7. Bila guru **Lupa PIN**, Admin klik tombol **Reset PIN** pada baris guru → PIN lama dihapus, semua sesi perangkat lama dikeluarkan seketika, dan guru bisa langsung membuat PIN 6 digit baru tanpa kode WhatsApp.
 
 ---
 
-## 4. Pemantauan Nilai, Finalisasi & Unduh Rapor
+## 3. Impor Excel 3 Mode & Uploader Modern
 
-1. Pantau progres pengisian nilai pada **Beranda** atau menu **Input Nilai** (gunakan tab **SANTRI LAKI-LAKI** dan **SANTRI PEREMPUAN**).
-2. Di menu **Rapor Santri**:
-   - **Rekap Nilai**: cek kelengkapan mapel, rata-rata, dan status rapor.
-   - **Ranking**: hitung ranking otomatis, lakukan koreksi manual bila diperlukan, atau kembalikan ke otomatis.
-   - **Catatan Wali Kelas**: isi nasehat & motivasi (ideal < 380 karakter agar rapi 1 halaman F4).
-   - **Kenaikan Kelas** *(khusus Semester 2)*: tetapkan Naik Kelas / Tidak Naik / Lulus, sahkan, lalu jalankan promosi ke tahun ajaran baru jika sudah siap.
-   - **Finalisasi**: kunci rapor agar data terkunci aman sebagai arsip resmi (Admin dapat membuka kunci dengan alasan wajib yang tercatat di Audit Log).
-   - **Unduh & Cetak Rapor**:
-     - Unduh satuan atau massal (per kelas, santri terpilih, semua Laki-laki, atau semua Perempuan).
-     - Pilih format: **PDF (.pdf)**, **Word Gabungan (.docx)**, **Word Per Santri (.zip)**, **Excel Multi-Sheet (.xlsx)**, **Excel Per Santri (.zip)**, atau **Cetak Rapor** langsung (kertas F4 210 × 330 mm, Portrait, Skala 100%, matikan Headers & Footers).
+Tersedia pada menu **Data Santri** dan **Data Guru**:
+1. Klik **Impor Excel** → unduh template resmi (`.xlsx`) bila belum punya.
+2. Unggah file dengan menekan tombol hijau besar **`PILIH FILE EXCEL`** (HP/laptop) atau seret file langsung ke kotak unggah (laptop).
+3. Pilih salah satu dari **3 Mode Impor**:
+   - **Tambahkan Data Baru**: hanya menambah baris baru; NIS/kode lama dilewati.
+   - **Perbarui Data Lama**: memperbarui data yang cocok berdasarkan NIS/kode sekaligus menambah data baru. PIN guru lama dan nilai santri tidak berubah.
+   - **Ganti Daftar Aktif**: memperbarui daftar sesuai file Excel baru; santri/guru aktif yang tidak tercantum di Excel otomatis **diarsipkan** dengan aman. Sistem otomatis membuat **Snapshot Cadangan Database** terlebih dahulu, serta menjaga nilai, rapor final, PIN guru, dan akun Administrator tetap utuh.
+4. Periksa kotak **Pratinjau Dampak Sebelum Impor** (jumlah ditambah, diperbarui, dilewati, diarsipkan), lalu klik **Proses Impor**.
 
 ---
 
-## 5. Pengaturan & Pengaturan Lanjutan
+## 4. Pengelolaan Data Massal (Arsip & Hapus Aman)
 
-Menu **Pengaturan** dibagi menjadi dua bagian:
-- **Pengaturan Utama**: Identitas & Tema (Logo, TTD Pimpinan, Stempel), Aturan Akademik (Predikat & Template Capaian), Format Rapor (Pratinjau langsung & versioning), dan **Pengaturan Akun** (ubah nama, email login, serta kata sandi Administrator).
-- **Pengaturan Lanjutan**:
-  - **Backup, Sesi & PWA**: atur durasi "Ingat Saya di Perangkat Ini" (default 30 hari), unduh/pulihkan Backup JSON SHA-256, dan panduan instalasi PWA.
-  - **Kelola Admin**: tambah akun Administrator baru untuk regenerasi pengurus atau nonaktifkan Administrator lama (Administrator aktif terakhir dilindungi agar tidak dapat dihapus atau dinonaktifkan).
-  - **Audit Log**: riwayat lengkap perubahan nilai, ranking, PIN, finalisasi, dan pengaturan.
-  - **Kesehatan Sistem**: pantau koneksi database, versi aplikasi (`v1.2.0`), dan unduh diagnostik tersanitasi.
+Pada menu **Data Santri** dan **Data Guru**:
+- Gunakan kotak centang (*checkbox*) per baris atau centang di judul tabel untuk memilih seluruh halaman aktif.
+- Jika data lebih dari 1 halaman, klik tautan **Pilih seluruh ... sesuai filter** pada bilah hijau di atas tabel bila ingin memilih seluruh hasil filter.
+- Pilih **Arsipkan Terpilih** (paling disarankan — menyembunyikan dari daftar aktif tanpa menghapus apa pun) atau **Hapus Terpilih**.
+- Gunakan tombol **Hapus Semua...** untuk menghapus berdasarkan filter aktif, kelas tertentu, seluruh santri laki-laki, seluruh santri perempuan, atau seluruh data.
+- **Lapisan Keamanan Hapus Massal**:
+  1. Pratinjau jumlah data terdampak tampil terlebih dahulu.
+  2. Admin wajib mengetik persis `HAPUS DATA` dan memasukkan **Kata Sandi Admin**.
+  3. Sistem otomatis membuat **Snapshot Cadangan JSON** sebelum menghapus (jika cadangan gagal, penghapusan dibatalkan).
+  4. Santri yang memiliki nilai/rapor dan guru yang memiliki penugasan/riwayat nilai **otomatis diarsipkan**, tidak dihapus permanen.
+  5. Akun **Administrator Pondok** tidak akan pernah tersentuh oleh penghapusan guru.
+- Snapshot cadangan otomatis dapat diunduh atau dipulihkan kapan saja melalui **Pengaturan → Pengaturan Lanjutan → Backup, Sesi & PWA**.
+
+---
+
+## 5. Instalasi Aplikasi di HP & Laptop (PWA)
+
+Tombol **Instal Aplikasi** tersedia langsung di halaman **Login**, **Beranda Guru**, **Beranda Admin**, dan **Menu Samping** (otomatis hilang bila sudah terinstal):
+- **Android (Chrome)**: klik **Instal Aplikasi** → konfirmasi **Instal**.
+- **iPhone / iPad (Safari)**: klik tombol **Bagikan (Share)** → **Tambahkan ke Layar Utama (Add to Home Screen)**.
+- **Laptop Windows / MacBook (Chrome / Edge)**: klik **Instal Aplikasi** atau ikon instal di bilah alamat browser.
+- Ketika ada pembaruan aplikasi, muncul spanduk hijau **Pembaruan E-RAPOR PQPS tersedia** — klik **Perbarui Sekarang** untuk memuat versi terbaru.

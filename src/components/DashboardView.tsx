@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { getGenderGroupShort } from '../shared/academic.ts';
 import type { DashboardDataDTO, RoleType } from '../shared/types.ts';
 import {
   AlertTriangle,
@@ -427,12 +428,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <span className="text-sm font-semibold text-[#111815]">{cls.className}</span>
                       <span
                         className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
-                          cls.genderGroup === 'P'
+                          cls.genderGroup === 'LP'
+                            ? 'bg-indigo-50 text-indigo-800 border border-indigo-200'
+                            : cls.genderGroup === 'P'
                             ? 'bg-amber-50 text-amber-800 border border-amber-200'
                             : 'bg-[#EBF4F0] text-[#0B4F35]'
                         }`}
                       >
-                        {cls.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'}
+                        {getGenderGroupShort(cls.genderGroup)}
                       </span>
                       <span className="text-xs text-[#55665F]">
                         · Wali: {cls.homeroomName} · {cls.studentCount} santri

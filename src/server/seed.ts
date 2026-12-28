@@ -1,4 +1,4 @@
-import { eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   academicYears,
@@ -27,6 +27,7 @@ import {
   DEFAULT_COMPETENCY_BY_PREDICATE,
   DEFAULT_GRADE_CATEGORIES,
   DEFAULT_SUBJECTS_PQPS,
+  isCombinedClassName,
 } from '../shared/academic.ts';
 import { auditLogs } from '../db/schema.ts';
 import {
@@ -35,6 +36,7 @@ import {
   hashPassword,
   setSettingMeta,
 } from './auth.ts';
+import { recalculateClassAutoRankings } from './helpers.ts';
 
 export const OFFICIAL_ADMIN_DEFAULTS = {
   fullName: 'Administrator PQPS',
@@ -272,6 +274,284 @@ export async function ensureGradeCategoriesCleanAndAligned() {
   }
 }
 
+/**
+ * Menyatukan kelas gabungan (seperti "Tahsin (Ikhwan & Akhwat)") yang sebelumnya
+ * terpecah menjadi dua kelas terpisah (Laki-laki & Perempuan) menjadi SATU kelas
+ * gabungan (gender_group = 'LP') tanpa kehilangan satu pun santri, nilai, catatan,
+ * penugasan guru, atau rapor, sekaligus menghitung ulang peringkat gabungan seluruh santri.
+ *
+ * Pemilihan baris kelas utama (keep):
+ * - Memprioritaskan baris ber-gender 'P' (atau jumlah mapel terpetakan paling ringkas > 0)
+ *   agar daftar 8 mapel kanonik kelas Tahsin (Akhwat) dipertahankan, bukan 15 mapel bawaan.
+ * - 100% idempoten dan dilindungi advisory lock agar aman pada serverless cold start.
+ */
+export async function ensureCombinedClassesMerged() {
+  const mergedTargets: Array<{ keepClassId: number; academicYearId: number; name: string }> = [];
+
+  try {
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(73920133)`);
+
+      const allClasses = await tx.select().from(classes);
+      const combinedClasses = allClasses.filter((c) => isCombinedClassName(c.name));
+      if (combinedClasses.length === 0) return;
+
+      // Kelompokkan berdasarkan (academicYearId, nama kelas lowercase trimmed)
+      const groups = new Map<string, typeof combinedClasses>();
+      for (const c of combinedClasses) {
+        const key = `${c.academicYearId}::${c.name.trim().toLowerCase()}`;
+        const list = groups.get(key) || [];
+        list.push(c);
+        groups.set(key, list);
+      }
+
+      const combinedIds = combinedClasses.map((c) => c.id);
+      const csRows = await tx
+        .select({
+          classId: classSubjects.classId,
+          subjectId: classSubjects.subjectId,
+          isRequired: classSubjects.isRequired,
+          displayOrder: classSubjects.displayOrder,
+          isDemo: classSubjects.isDemo,
+        })
+        .from(classSubjects)
+        .where(inArray(classSubjects.classId, combinedIds));
+
+      const csCountByClass = new Map<number, number>();
+      for (const r of csRows) {
+        csCountByClass.set(r.classId, (csCountByClass.get(r.classId) || 0) + 1);
+      }
+
+      for (const group of groups.values()) {
+        if (group.length === 1) {
+          const single = group[0];
+          if ((single.genderGroup || '').toUpperCase() !== 'LP') {
+            await tx
+              .update(classes)
+              .set({ genderGroup: 'LP' })
+              .where(eq(classes.id, single.id));
+          }
+          continue;
+        }
+
+        // Pilih kelas utama (keep):
+        // 1. Jika sudah ada yang 'LP', prioritaskan itu (kecuali punya 0 mapel sementara yang lain punya)
+        // 2. Prioritaskan baris 'P' dengan mapel > 0 (mempertahankan 8 mapel kanonik Tahsin Akhwat)
+        // 3. Lalu jumlah mapel paling ringkas (> 0), lalu id terkecil
+        const sorted = [...group].sort((a, b) => {
+          const aCount = csCountByClass.get(a.id) || 0;
+          const bCount = csCountByClass.get(b.id) || 0;
+          const aHasMapel = aCount > 0 ? 0 : 1;
+          const bHasMapel = bCount > 0 ? 0 : 1;
+          if (aHasMapel !== bHasMapel) return aHasMapel - bHasMapel;
+
+          const rankGender = (g: string | null) => {
+            const u = (g || '').toUpperCase();
+            if (u === 'LP') return 0;
+            if (u === 'P') return 1;
+            return 2;
+          };
+          const rgDiff = rankGender(a.genderGroup) - rankGender(b.genderGroup);
+          if (rgDiff !== 0) return rgDiff;
+
+          if (aCount !== bCount) return aCount - bCount;
+          return a.id - b.id;
+        });
+
+        const keep = sorted[0];
+        const drops = sorted.slice(1);
+        const dropIds = drops.map((d) => d.id);
+
+        // 1. Tandai kelas utama sebagai gabungan 'LP'
+        await tx
+          .update(classes)
+          .set({ genderGroup: 'LP', isActive: true })
+          .where(eq(classes.id, keep.id));
+
+        // 2. Jika kelas utama tidak punya class_subjects sama sekali, salin dari kelas pertama yang punya
+        if ((csCountByClass.get(keep.id) || 0) === 0) {
+          const donor = drops.find((d) => (csCountByClass.get(d.id) || 0) > 0);
+          if (donor) {
+            const donorCs = csRows.filter((r) => r.classId === donor.id);
+            if (donorCs.length > 0) {
+              await tx
+                .insert(classSubjects)
+                .values(
+                  donorCs.map((r) => ({
+                    classId: keep.id,
+                    subjectId: r.subjectId,
+                    isRequired: r.isRequired,
+                    displayOrder: r.displayOrder,
+                    isDemo: r.isDemo,
+                  }))
+                )
+                .onConflictDoNothing();
+            }
+          }
+        }
+
+        // 3. Pindahkan seluruh santri (students.current_class_id & student_enrollments.class_id)
+        await tx
+          .update(students)
+          .set({ currentClassId: keep.id, updatedAt: new Date() })
+          .where(inArray(students.currentClassId, dropIds));
+
+        await tx
+          .update(studentEnrollments)
+          .set({ classId: keep.id })
+          .where(inArray(studentEnrollments.classId, dropIds));
+
+        // 4. Pindahkan seluruh data akademik (grades, homeroom_notes, promotion_decisions, report_cards)
+        await tx
+          .update(grades)
+          .set({ classId: keep.id })
+          .where(inArray(grades.classId, dropIds));
+
+        await tx
+          .update(homeroomNotes)
+          .set({ classId: keep.id })
+          .where(inArray(homeroomNotes.classId, dropIds));
+
+        await tx
+          .update(promotionDecisions)
+          .set({ fromClassId: keep.id })
+          .where(inArray(promotionDecisions.fromClassId, dropIds));
+
+        await tx
+          .update(promotionDecisions)
+          .set({ targetClassId: keep.id })
+          .where(inArray(promotionDecisions.targetClassId, dropIds));
+
+        await tx
+          .update(reportCards)
+          .set({ classId: keep.id })
+          .where(inArray(reportCards.classId, dropIds));
+
+        // 5. Pindahkan rankings secara aman (hindari konflik unik studentId + keep.id + semesterId)
+        const existingKeepRanks = await tx
+          .select({ studentId: rankings.studentId, semesterId: rankings.semesterId })
+          .from(rankings)
+          .where(eq(rankings.classId, keep.id));
+        const keepRankKeySet = new Set(
+          existingKeepRanks.map((r) => `${r.studentId}:${r.semesterId}`)
+        );
+        const dropRankRows = await tx
+          .select({ id: rankings.id, studentId: rankings.studentId, semesterId: rankings.semesterId })
+          .from(rankings)
+          .where(inArray(rankings.classId, dropIds));
+        const conflictingRankIds = dropRankRows
+          .filter((r) => keepRankKeySet.has(`${r.studentId}:${r.semesterId}`))
+          .map((r) => r.id);
+        if (conflictingRankIds.length > 0) {
+          await tx.delete(rankings).where(inArray(rankings.id, conflictingRankIds));
+        }
+        await tx
+          .update(rankings)
+          .set({ classId: keep.id })
+          .where(inArray(rankings.classId, dropIds));
+
+        // 6. Gabungkan teacher_assignments (salin tanpa duplikat ke keep.id, lalu hapus baris dropIds)
+        const dropTaRows = await tx
+          .select()
+          .from(teacherAssignments)
+          .where(inArray(teacherAssignments.classId, dropIds));
+        if (dropTaRows.length > 0) {
+          await tx
+            .insert(teacherAssignments)
+            .values(
+              dropTaRows.map((ta) => ({
+                teacherId: ta.teacherId,
+                classId: keep.id,
+                subjectId: ta.subjectId,
+                academicYearId: ta.academicYearId,
+                isDemo: ta.isDemo,
+              }))
+            )
+            .onConflictDoNothing();
+          await tx
+            .delete(teacherAssignments)
+            .where(inArray(teacherAssignments.classId, dropIds));
+        }
+
+        // 7. Gabungkan homeroom_assignments (pertahankan wali kelas keep jika sudah ada; jika belum, pindahkan dari drop)
+        const existingKeepHr = await tx
+          .select({ id: homeroomAssignments.id })
+          .from(homeroomAssignments)
+          .where(
+            and(
+              eq(homeroomAssignments.classId, keep.id),
+              eq(homeroomAssignments.academicYearId, keep.academicYearId)
+            )
+          )
+          .limit(1);
+        if (existingKeepHr.length === 0) {
+          const donorHr = (
+            await tx
+              .select()
+              .from(homeroomAssignments)
+              .where(
+                and(
+                  inArray(homeroomAssignments.classId, dropIds),
+                  eq(homeroomAssignments.academicYearId, keep.academicYearId)
+                )
+              )
+              .limit(1)
+          )[0];
+          if (donorHr) {
+            await tx
+              .insert(homeroomAssignments)
+              .values({
+                teacherId: donorHr.teacherId,
+                classId: keep.id,
+                academicYearId: keep.academicYearId,
+                isDemo: donorHr.isDemo,
+              })
+              .onConflictDoNothing();
+          }
+        }
+        await tx
+          .delete(homeroomAssignments)
+          .where(inArray(homeroomAssignments.classId, dropIds));
+
+        // 8. Hapus baris kelas pecahan (class_subjects duplikat ikut bersih lewat ON DELETE CASCADE)
+        await tx.delete(classes).where(inArray(classes.id, dropIds));
+
+        await tx.insert(auditLogs).values({
+          actorProfileId: null,
+          actorName: 'Sistem E-RAPOR PQPS',
+          actorRole: 'admin',
+          action: 'MERGE_COMBINED_CLASS',
+          entityType: 'class',
+          entityId: String(keep.id),
+          summary: `Penggabungan otomatis kelas "${keep.name}" (ID digabung: ${dropIds.join(', ')} → ID utama ${keep.id}, kelompok Ikhwan & Akhwat / LP).`,
+        });
+
+        mergedTargets.push({
+          keepClassId: keep.id,
+          academicYearId: keep.academicYearId,
+          name: keep.name,
+        });
+      }
+    });
+
+    // 9. Setelah transaksi commit, hitung ulang peringkat & ringkasan rapor gabungan pada seluruh semester tahun ajaran tersebut
+    for (const target of mergedTargets) {
+      const yearSems = await db
+        .select({ id: semesters.id })
+        .from(semesters)
+        .where(eq(semesters.academicYearId, target.academicYearId));
+      for (const sem of yearSems) {
+        await recalculateClassAutoRankings(target.keepClassId, sem.id, null, false);
+      }
+    }
+  } catch (err) {
+    console.warn(
+      'Catatan penggabungan otomatis kelas gabungan (non-fatal):',
+      err instanceof Error ? err.message : ''
+    );
+  }
+}
+
 async function runCoreSetup() {
   await ensureAdditiveV130Schema();
   await ensureSuperAdminMigration();
@@ -339,6 +619,10 @@ async function runCoreSetup() {
   // - Tidak pernah mereset kata sandi saat aplikasi diperbarui atau di-deploy ulang.
   // - Otomatis menonaktifkan diri (official_admin_bootstrapped = true) setelah selesai.
   await bootstrapOfficialAdminOnce();
+
+  // 6. Pastikan kelas gabungan (seperti "Tahsin (Ikhwan & Akhwat)") tersatukan menjadi 1 kelas 'LP'
+  //    agar seluruh santri laki-laki & perempuan dihitung dalam satu peringkat gabungan yang akurat.
+  await ensureCombinedClassesMerged();
 }
 
 export async function bootstrapOfficialAdminOnce(): Promise<{ created: boolean; skippedReason?: string }> {

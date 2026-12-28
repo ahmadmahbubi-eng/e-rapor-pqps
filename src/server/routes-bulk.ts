@@ -17,8 +17,12 @@ import {
   teachers,
   userRoles,
 } from '../db/schema.ts';
-import { getStudentNis } from '../shared/academic.ts';
-import type { BulkDeletePreviewDTO, ImportPreviewDTO } from '../shared/types.ts';
+import {
+  getStudentNis,
+  isCombinedClassName,
+  normalizeClassGenderGroup,
+} from '../shared/academic.ts';
+import type { BulkDeletePreviewDTO, ClassGenderGroup, ImportPreviewDTO } from '../shared/types.ts';
 import {
   type AuthRequest,
   requireAuth,
@@ -916,7 +920,7 @@ bulkRouter.post('/students/import/execute', requireAuth, requireRole(['admin']),
     let updated = 0;
     let skipped = 0;
     let archived = 0;
-    const createdClasses: Array<{ id: number; name: string; genderGroup: 'L' | 'P' }> = [];
+    const createdClasses: Array<{ id: number; name: string; genderGroup: ClassGenderGroup }> = [];
     const errors: Array<{ row: number; message: string }> = [];
 
     await db.transaction(async (tx) => {
@@ -934,7 +938,7 @@ bulkRouter.post('/students/import/execute', requireAuth, requireRole(['admin']),
 
       const classByKey = new Map<string, (typeof allClasses)[number]>();
       for (const c of allClasses) {
-        classByKey.set(`${c.name.trim().toLowerCase()}::${(c.genderGroup || 'L').toUpperCase()}`, c);
+        classByKey.set(`${c.name.trim().toLowerCase()}::${normalizeClassGenderGroup(c.genderGroup)}`, c);
       }
 
       const byNis = new Map<string, (typeof existingAll)[number]>();
@@ -962,7 +966,7 @@ bulkRouter.post('/students/import/execute', requireAuth, requireRole(['admin']),
       const validRows: ValidStudentRow[] = [];
       const missingClassesMap = new Map<
         string,
-        { name: string; genderGroup: 'L' | 'P'; pesantrenLevel: string }
+        { name: string; genderGroup: ClassGenderGroup; pesantrenLevel: string }
       >();
       const currentYear = new Date().getFullYear();
 
@@ -987,11 +991,17 @@ bulkRouter.post('/students/import/execute', requireAuth, requireRole(['admin']),
           continue;
         }
 
-        const clsKey = className ? `${className.toLowerCase()}::${gender}` : '';
+        const lowerClass = className.toLowerCase();
+        const combinedKey = className ? `${lowerClass}::LP` : '';
+        const targetClassGender: ClassGenderGroup =
+          className && (classByKey.has(combinedKey) || isCombinedClassName(className))
+            ? 'LP'
+            : gender;
+        const clsKey = className ? `${lowerClass}::${targetClassGender}` : '';
         if (clsKey && !classByKey.has(clsKey) && !missingClassesMap.has(clsKey)) {
           missingClassesMap.set(clsKey, {
             name: className,
-            genderGroup: gender,
+            genderGroup: targetClassGender,
             pesantrenLevel: String(r.pesantrenClass || className).trim(),
           });
         }
@@ -1033,7 +1043,7 @@ bulkRouter.post('/students/import/execute', requireAuth, requireRole(['admin']),
         const newClassSubjectRows: Array<typeof classSubjects.$inferInsert> = [];
 
         for (const newCls of insertedClasses) {
-          const g: 'L' | 'P' = newCls.genderGroup === 'P' ? 'P' : 'L';
+          const g: ClassGenderGroup = normalizeClassGenderGroup(newCls.genderGroup);
           classByKey.set(`${newCls.name.trim().toLowerCase()}::${g}`, newCls);
           createdClasses.push({ id: newCls.id, name: newCls.name, genderGroup: g });
           const defaultSubjs = await resolveDefaultSubjectIdsForNewClass(tx, newCls.name, allSubjs);

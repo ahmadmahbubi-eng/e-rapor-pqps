@@ -4,6 +4,7 @@ import {
   buildBulkReportFileName,
   buildSingleReportFileName,
   formatDecimalID,
+  getGenderGroupShort,
   getReportLegendCategories,
   getStudentNis,
 } from '../shared/academic.ts';
@@ -656,8 +657,7 @@ export async function downloadBatchReportsPDF(
   const first = reports[0];
   const fileName = buildBulkReportFileName(
     label || first.classInfo.name,
-    genderGroupLabel ||
-      (first.classInfo.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'),
+    genderGroupLabel || getGenderGroupShort(first.classInfo.genderGroup),
     first.semester.number,
     first.academicYear.name,
     'pdf'

@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
 import type { ParsedExcelImportResult } from '../lib/excelUtils.ts';
-import { formatDecimalID, getStudentNis } from '../shared/academic.ts';
+import {
+  classMatchesGenderTab,
+  formatDecimalID,
+  getGenderGroupShort,
+  getStudentNis,
+} from '../shared/academic.ts';
 import type {
   BulkDeletePreviewDTO,
   ClassDTO,
@@ -145,7 +150,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
   } | null>(null);
 
   const genderClasses = useMemo(
-    () => classes.filter((c) => (c.genderGroup || 'L') === genderTab),
+    () => classes.filter((c) => classMatchesGenderTab(c.genderGroup, genderTab)),
     [classes, genderTab]
   );
 
@@ -537,7 +542,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
   };
 
   const modalClasses = useMemo(
-    () => classes.filter((c) => (c.genderGroup || 'L') === form.gender),
+    () => classes.filter((c) => classMatchesGenderTab(c.genderGroup, form.gender)),
     [classes, form.gender]
   );
 
@@ -1140,7 +1145,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
                     <option value="">— Pilih Kelas —</option>
                     {modalClasses.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.name} ({c.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'})
+                        {c.name} ({getGenderGroupShort(c.genderGroup)})
                       </option>
                     ))}
                   </select>

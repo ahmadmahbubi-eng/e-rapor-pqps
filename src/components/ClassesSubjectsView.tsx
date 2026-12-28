@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
+import { getGenderGroupShort } from '../shared/academic.ts';
 import type {
   AcademicYearDTO,
   ClassDTO,
+  ClassGenderGroup,
   SemesterDTO,
   SubjectDTO,
   TeacherDTO,
@@ -40,7 +42,7 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
   onDataMutated,
 }) => {
   const [tab, setTab] = useState<'classes' | 'subjects' | 'years'>('classes');
-  const [genderFilter, setGenderFilter] = useState<'all' | 'L' | 'P'>('all');
+  const [genderFilter, setGenderFilter] = useState<'all' | 'L' | 'P' | 'LP'>('all');
   const [teachers, setTeachers] = useState<TeacherDTO[]>([]);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -49,7 +51,7 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
   const [editingClass, setEditingClass] = useState<ClassDTO | null>(null);
   const [classForm, setClassForm] = useState({
     name: '',
-    genderGroup: 'L' as 'L' | 'P',
+    genderGroup: 'L' as ClassGenderGroup,
     pesantrenLevel: 'IV (Empat)',
     levelOrder: 1,
     academicYearId: 0,
@@ -100,7 +102,7 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
     setEditingClass(null);
     setClassForm({
       name: '',
-      genderGroup: genderFilter === 'P' ? 'P' : 'L',
+      genderGroup: genderFilter === 'P' ? 'P' : genderFilter === 'LP' ? 'LP' : 'L',
       pesantrenLevel: 'IV (Empat)',
       levelOrder: classes.length + 1,
       academicYearId: activeYear?.id || 0,
@@ -115,7 +117,7 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
     setEditingClass(c);
     setClassForm({
       name: c.name,
-      genderGroup: (c.genderGroup || 'L') as 'L' | 'P',
+      genderGroup: (c.genderGroup || 'L') as ClassGenderGroup,
       pesantrenLevel: c.pesantrenLevel || 'IV (Empat)',
       levelOrder: c.levelOrder,
       academicYearId: c.academicYearId,
@@ -392,6 +394,10 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
                   id: 'P',
                   label: `Santri Perempuan (${classes.filter((c) => c.genderGroup === 'P').length})`,
                 },
+                {
+                  id: 'LP',
+                  label: `Ikhwan & Akhwat (${classes.filter((c) => c.genderGroup === 'LP').length})`,
+                },
               ] as const
             ).map((f) => (
               <button
@@ -427,16 +433,18 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
                     <div>
                       <div className="flex items-start justify-between gap-2">
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <p className="text-base font-bold text-[#111815]">{c.name}</p>
                             <span
                               className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
-                                c.genderGroup === 'P'
+                                c.genderGroup === 'LP'
+                                  ? 'bg-indigo-50 text-indigo-800 border border-indigo-200'
+                                  : c.genderGroup === 'P'
                                   ? 'bg-amber-50 text-amber-800 border border-amber-200'
                                   : 'bg-[#EBF4F0] text-[#0B4F35]'
                               }`}
                             >
-                              {c.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'}
+                              {getGenderGroupShort(c.genderGroup)}
                             </span>
                           </div>
                           <p className="text-xs text-[#55665F] mt-0.5">
@@ -750,12 +758,13 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
                   <select
                     value={classForm.genderGroup}
                     onChange={(e) =>
-                      setClassForm({ ...classForm, genderGroup: e.target.value as 'L' | 'P' })
+                      setClassForm({ ...classForm, genderGroup: e.target.value as ClassGenderGroup })
                     }
                     className="w-full h-11 px-3 rounded-xl border border-[#CBD5D0] text-sm bg-white"
                   >
                     <option value="L">Laki-laki</option>
                     <option value="P">Perempuan</option>
+                    <option value="LP">Ikhwan &amp; Akhwat (Gabungan)</option>
                   </select>
                 </div>
                 <div>
@@ -829,7 +838,7 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
                             }));
                             showToast(
                               'success',
-                              `Daftar mapel disalin dari ${srcClass.name} (${srcClass.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'}) — ${srcClass.subjectIds.length} mapel. Klik Simpan Kelas.`
+                              `Daftar mapel disalin dari ${srcClass.name} (${getGenderGroupShort(srcClass.genderGroup)}) — ${srcClass.subjectIds.length} mapel. Klik Simpan Kelas.`
                             );
                           }
                           e.target.value = '';
@@ -841,7 +850,7 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
                           .filter((c) => !editingClass || c.id !== editingClass.id)
                           .map((c) => (
                             <option key={c.id} value={String(c.id)}>
-                              {c.name} ({c.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'} · {c.subjectIds?.length || 0} mapel)
+                              {c.name} ({getGenderGroupShort(c.genderGroup)} · {c.subjectIds?.length || 0} mapel)
                             </option>
                           ))}
                       </select>

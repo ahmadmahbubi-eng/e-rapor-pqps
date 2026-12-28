@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
 import type { ParsedExcelImportResult } from '../lib/excelUtils.ts';
+import { getGenderGroupShort } from '../shared/academic.ts';
 import type {
   AcademicYearDTO,
   BulkDeletePreviewDTO,
@@ -1528,7 +1529,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   <option value="">Bukan Wali Kelas</option>
                   {activeYearClasses.map((c) => (
                     <option key={c.id} value={String(c.id)}>
-                      Wali Kelas {c.name} ({c.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'})
+                      Wali Kelas {c.name} ({getGenderGroupShort(c.genderGroup)})
                     </option>
                   ))}
                 </select>
@@ -1549,8 +1550,12 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                         <div className="flex items-center justify-between mb-3">
                           <span className="text-sm font-bold text-[#111815]">
                             {cls.name} ·{' '}
-                            <span className="text-[#0B4F35]">
-                              {cls.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'}
+                            <span
+                              className={
+                                cls.genderGroup === 'LP' ? 'text-indigo-700' : 'text-[#0B4F35]'
+                              }
+                            >
+                              {getGenderGroupShort(cls.genderGroup)}
                             </span>
                           </span>
                           <button

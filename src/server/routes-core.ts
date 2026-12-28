@@ -22,7 +22,14 @@ import {
   userRoles,
   userSessions,
 } from '../db/schema.ts';
-import { getStudentNis, getUniqueSortedGradeCategories } from '../shared/academic.ts';
+import {
+  getGenderGroupLabel,
+  getGenderGroupShort,
+  getStudentNis,
+  getUniqueSortedGradeCategories,
+  isCombinedClassName,
+  normalizeClassGenderGroup,
+} from '../shared/academic.ts';
 import {
   type AuthRequest,
   buildUserSession,
@@ -51,6 +58,7 @@ import { ensureCoreSetup, OFFICIAL_ADMIN_BOOTSTRAPPED_KEY, OFFICIAL_ADMIN_DEFAUL
 import { resolveDefaultSubjectIdsForNewClass } from './helpers.ts';
 import { broadcastEvent, getAllowedRealtimeConfigForSession } from './realtime.ts';
 import type {
+  ClassGenderGroup,
   DashboardDataDTO,
   PublicTeacherPickerItem,
   RoleType,
@@ -1255,7 +1263,7 @@ coreRouter.get('/context', requireAuth, async (req: AuthRequest, res) => {
       const mappedSubjIds = csByClass.get(c.id) || [];
       return {
         ...c,
-        genderGroup: (c.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+        genderGroup: normalizeClassGenderGroup(c.genderGroup),
         pesantrenLevel: c.pesantrenLevel || 'IV (Empat)',
         homeroomTeacherId: hrTeacher?.id ?? null,
         homeroomTeacherName: hrTeacher
@@ -1631,7 +1639,7 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
       classProgress.push({
         classId: c.id,
         className: c.name,
-        genderGroup: (c.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+        genderGroup: normalizeClassGenderGroup(c.genderGroup),
         homeroomName: hrTeacher
           ? `${hrTeacher.fullName}${hrTeacher.title ? ', ' + hrTeacher.title : ''}`
           : 'Belum ditentukan',
@@ -2284,7 +2292,7 @@ coreRouter.post('/students/import', requireAuth, requireRole(['admin']), async (
     let imported = 0;
     let updated = 0;
     let skipped = 0;
-    const createdClasses: Array<{ id: number; name: string; genderGroup: 'L' | 'P' }> = [];
+    const createdClasses: Array<{ id: number; name: string; genderGroup: ClassGenderGroup }> = [];
     const errors: Array<{ row: number; message: string }> = [];
     const chunkList = <T,>(arr: T[], size = 100): T[][] => {
       const out: T[][] = [];
@@ -2306,7 +2314,7 @@ coreRouter.post('/students/import', requireAuth, requireRole(['admin']), async (
 
       const classByKey = new Map<string, (typeof allClasses)[number]>();
       for (const c of allClasses) {
-        classByKey.set(`${c.name.trim().toLowerCase()}::${(c.genderGroup || 'L').toUpperCase()}`, c);
+        classByKey.set(`${c.name.trim().toLowerCase()}::${normalizeClassGenderGroup(c.genderGroup)}`, c);
       }
       const byNis = new Map<string, (typeof existingAll)[number]>();
       for (const st of existingAll) {
@@ -2314,7 +2322,10 @@ coreRouter.post('/students/import', requireAuth, requireRole(['admin']), async (
         if (k) byNis.set(k, st);
       }
 
-      const missingClasses = new Map<string, { name: string; genderGroup: 'L' | 'P'; pesantrenLevel: string }>();
+      const missingClasses = new Map<
+        string,
+        { name: string; genderGroup: ClassGenderGroup; pesantrenLevel: string }
+      >();
       const validRows: Array<{
         fullName: string;
         nis: string | null;
@@ -2349,11 +2360,17 @@ coreRouter.post('/students/import', requireAuth, requireRole(['admin']), async (
           });
           continue;
         }
-        const clsKey = className ? `${className.toLowerCase()}::${gender}` : '';
+        const lowerClass = className.toLowerCase();
+        const combinedKey = className ? `${lowerClass}::LP` : '';
+        const targetClassGender: ClassGenderGroup =
+          className && (classByKey.has(combinedKey) || isCombinedClassName(className))
+            ? 'LP'
+            : gender;
+        const clsKey = className ? `${lowerClass}::${targetClassGender}` : '';
         if (clsKey && !classByKey.has(clsKey) && !missingClasses.has(clsKey)) {
           missingClasses.set(clsKey, {
             name: className,
-            genderGroup: gender,
+            genderGroup: targetClassGender,
             pesantrenLevel: String(r.pesantrenClass || className).trim(),
           });
         }
@@ -2387,7 +2404,7 @@ coreRouter.post('/students/import', requireAuth, requireRole(['admin']), async (
         const insertedCls = await tx.insert(classes).values(payloads).returning();
         const csPayloads: Array<typeof classSubjects.$inferInsert> = [];
         for (const nc of insertedCls) {
-          const g: 'L' | 'P' = nc.genderGroup === 'P' ? 'P' : 'L';
+          const g: ClassGenderGroup = normalizeClassGenderGroup(nc.genderGroup);
           classByKey.set(`${nc.name.trim().toLowerCase()}::${g}`, nc);
           createdClasses.push({ id: nc.id, name: nc.name, genderGroup: g });
           const defaultSubjs = await resolveDefaultSubjectIdsForNewClass(tx, nc.name, allSubjs);
@@ -2772,7 +2789,7 @@ coreRouter.get('/teachers', requireAuth, requireRole(['admin']), async (_req, re
               id: a.id,
               classId: a.classId,
               className: cls?.name || '-',
-              genderGroup: (cls?.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+              genderGroup: normalizeClassGenderGroup(cls?.genderGroup),
               subjectId: a.subjectId,
               subjectName: subjMap.get(a.subjectId) || '-',
             };
@@ -2783,7 +2800,7 @@ coreRouter.get('/teachers', requireAuth, requireRole(['admin']), async (_req, re
               id: h.id,
               classId: h.classId,
               className: cls?.name || '-',
-              genderGroup: (cls?.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+              genderGroup: normalizeClassGenderGroup(cls?.genderGroup),
             };
           }),
         };
@@ -3521,7 +3538,7 @@ coreRouter.post('/teachers/assignments/import', requireAuth, requireRole(['admin
 
       const classByKey = new Map<string, (typeof allClasses)[number]>();
       for (const c of allClasses) {
-        classByKey.set(`${c.name.trim().toLowerCase()}::${(c.genderGroup || 'L').toUpperCase()}`, c);
+        classByKey.set(`${c.name.trim().toLowerCase()}::${normalizeClassGenderGroup(c.genderGroup)}`, c);
       }
 
       const subjByName = new Map<string, (typeof allSubjs)[number]>();
@@ -3531,7 +3548,7 @@ coreRouter.post('/teachers/assignments/import', requireAuth, requireRole(['admin
         subjByCode.set(s.code.trim().toLowerCase(), s);
       }
 
-      const missingClasses = new Map<string, { name: string; genderGroup: 'L' | 'P' }>();
+      const missingClasses = new Map<string, { name: string; genderGroup: ClassGenderGroup }>();
       const validRows: Array<{
         rowNum: number;
         teacher: (typeof allTeachers)[number];
@@ -3547,7 +3564,7 @@ coreRouter.post('/teachers/assignments/import', requireAuth, requireRole(['admin
         const tName = String(r.teacherName || '').trim().toLowerCase();
         const subjRaw = String(r.subjectName || '').trim();
         const className = String(r.className || '').trim();
-        const genderGroup = normalizeGender(r.genderGroup) || 'L';
+        const rawGroup = normalizeClassGenderGroup(r.genderGroup);
         const isHomeroom = normalizeYesNo(r.isHomeroom);
 
         let teacher: (typeof allTeachers)[number] | null = null;
@@ -3572,7 +3589,13 @@ coreRouter.post('/teachers/assignments/import', requireAuth, requireRole(['admin
           errors.push({ row: rowNum, message: 'Nama kelas kosong.' });
           continue;
         }
-        const clsKey = `${className.toLowerCase()}::${genderGroup}`;
+        const lowerClass = className.toLowerCase();
+        const combinedKey = `${lowerClass}::LP`;
+        const genderGroup: ClassGenderGroup =
+          rawGroup === 'LP' || classByKey.has(combinedKey) || isCombinedClassName(className)
+            ? 'LP'
+            : rawGroup;
+        const clsKey = `${lowerClass}::${genderGroup}`;
         if (!classByKey.has(clsKey) && !missingClasses.has(clsKey)) {
           missingClasses.set(clsKey, { name: className, genderGroup });
         }
@@ -3593,9 +3616,9 @@ coreRouter.post('/teachers/assignments/import', requireAuth, requireRole(['admin
         const insertedClasses = await tx.insert(classes).values(clsPayloads).returning();
         const csPayloads: Array<typeof classSubjects.$inferInsert> = [];
         for (const nc of insertedClasses) {
-          const g: 'L' | 'P' = nc.genderGroup === 'P' ? 'P' : 'L';
+          const g: ClassGenderGroup = normalizeClassGenderGroup(nc.genderGroup);
           classByKey.set(`${nc.name.trim().toLowerCase()}::${g}`, nc);
-          createdClasses.push(`${nc.name} (${g === 'P' ? 'Perempuan' : 'Laki-laki'})`);
+          createdClasses.push(`${nc.name} (${getGenderGroupShort(g)})`);
           const defaultSubjs = await resolveDefaultSubjectIdsForNewClass(tx, nc.name, allSubjs);
           for (const s of defaultSubjs) {
             csPayloads.push({
@@ -3698,7 +3721,12 @@ coreRouter.post('/classes', requireAuth, requireRole(['admin']), async (req: Aut
     const b = req.body || {};
     const name = String(b.name || '').trim();
     if (!name) return res.status(400).json({ error: 'Nama kelas wajib diisi.' });
-    const genderGroup: 'L' | 'P' = normalizeGender(b.genderGroup) || 'L';
+    const genderGroup: ClassGenderGroup =
+      b.genderGroup !== undefined && String(b.genderGroup).trim() !== ''
+        ? normalizeClassGenderGroup(b.genderGroup)
+        : isCombinedClassName(name)
+        ? 'LP'
+        : 'L';
 
     let academicYearId = Number(b.academicYearId || 0);
     if (!academicYearId) {
@@ -3712,7 +3740,7 @@ coreRouter.post('/classes', requireAuth, requireRole(['admin']), async (req: Aut
       .where(and(eq(classes.academicYearId, academicYearId), eq(classes.genderGroup, genderGroup)));
     if (existingSame.some((c) => c.name.trim().toLowerCase() === name.toLowerCase())) {
       return res.status(409).json({
-        error: `Kelas "${name}" untuk kelompok ${genderGroup === 'P' ? 'Santri Perempuan' : 'Santri Laki-laki'} sudah ada.`,
+        error: `Kelas "${name}" untuk kelompok ${getGenderGroupLabel(genderGroup)} sudah ada.`,
       });
     }
 
@@ -3796,12 +3824,10 @@ coreRouter.put('/classes/:id', requireAuth, requireRole(['admin']), async (req: 
     const existing = (await db.select().from(classes).where(eq(classes.id, id)).limit(1))[0];
     if (!existing) return res.status(404).json({ error: 'Kelas tidak ditemukan.' });
 
-    const nextGender: 'L' | 'P' =
+    const nextGender: ClassGenderGroup =
       b.genderGroup !== undefined
-        ? normalizeGender(b.genderGroup) || 'L'
-        : existing.genderGroup === 'P'
-        ? 'P'
-        : 'L';
+        ? normalizeClassGenderGroup(b.genderGroup)
+        : normalizeClassGenderGroup(existing.genderGroup);
 
     const updated = (
       await db

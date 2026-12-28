@@ -7,7 +7,12 @@ import {
   saveOfflineDraft,
   type OfflineGradeDraft,
 } from '../lib/api.ts';
-import { generateCompetencyText, getStudentNis } from '../shared/academic.ts';
+import {
+  classMatchesGenderTab,
+  generateCompetencyText,
+  getGenderGroupShort,
+  getStudentNis,
+} from '../shared/academic.ts';
 import type {
   ClassDTO,
   CompetencyMethod,
@@ -101,14 +106,14 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
   }, [classes, selectedSemester, isAdmin, session]);
 
   const allowedClasses = useMemo(
-    () => allAccessibleClasses.filter((c) => (c.genderGroup || 'L') === genderTab),
+    () => allAccessibleClasses.filter((c) => classMatchesGenderTab(c.genderGroup, genderTab)),
     [allAccessibleClasses, genderTab]
   );
 
   // If teacher only teaches female classes, auto-switch gender tab to 'P'
   useEffect(() => {
-    const hasL = allAccessibleClasses.some((c) => (c.genderGroup || 'L') === 'L');
-    const hasP = allAccessibleClasses.some((c) => c.genderGroup === 'P');
+    const hasL = allAccessibleClasses.some((c) => classMatchesGenderTab(c.genderGroup, 'L'));
+    const hasP = allAccessibleClasses.some((c) => classMatchesGenderTab(c.genderGroup, 'P'));
     if (!hasL && hasP && genderTab === 'L') setGenderTab('P');
     if (hasL && !hasP && genderTab === 'P') setGenderTab('L');
   }, [allAccessibleClasses, genderTab]);
@@ -1359,6 +1364,7 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
                   {allowedClasses.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name}
+                      {c.genderGroup === 'LP' ? ` (${getGenderGroupShort(c.genderGroup)})` : ''}
                     </option>
                   ))}
                 </select>

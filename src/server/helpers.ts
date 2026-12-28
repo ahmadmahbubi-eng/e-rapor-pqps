@@ -24,6 +24,7 @@ import {
   generateRankProgressText,
   getReportLegendCategories,
   getStudentNis,
+  normalizeClassGenderGroup,
 } from '../shared/academic.ts';
 import { getAppSettings } from './auth.ts';
 import type {
@@ -527,7 +528,7 @@ export async function buildFullReportCard(
     classInfo: {
       id: classRow?.id ?? 0,
       name: classRow?.name ?? '-',
-      genderGroup: (classRow?.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+      genderGroup: normalizeClassGenderGroup(classRow?.genderGroup),
       pesantrenLevel: enrollment?.pesantrenClass || classRow?.pesantrenLevel || 'IV (Empat)',
       homeroomTeacherName,
     },
@@ -788,7 +789,7 @@ export async function buildBulkFullReportCards(
       classInfo: {
         id: classRow?.id ?? 0,
         name: classRow?.name ?? '-',
-        genderGroup: (classRow?.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+        genderGroup: normalizeClassGenderGroup(classRow?.genderGroup),
         pesantrenLevel: enrollment?.pesantrenClass || classRow?.pesantrenLevel || 'IV (Empat)',
         homeroomTeacherName,
       },
@@ -895,9 +896,9 @@ export async function resolveDefaultSubjectIdsForNewClass(
         .map((c) => ({ cls: c, list: byClass.get(c.id) || [] }))
         .filter((item) => item.list.length > 0)
         .sort((a, b) => {
-          const aIsP = a.cls.genderGroup === 'P' ? 0 : 1;
-          const bIsP = b.cls.genderGroup === 'P' ? 0 : 1;
-          if (aIsP !== bIsP) return aIsP - bIsP;
+          const aPri = a.cls.genderGroup === 'LP' || a.cls.genderGroup === 'P' ? 0 : 1;
+          const bPri = b.cls.genderGroup === 'LP' || b.cls.genderGroup === 'P' ? 0 : 1;
+          if (aPri !== bPri) return aPri - bPri;
           return a.list.length - b.list.length;
         });
 

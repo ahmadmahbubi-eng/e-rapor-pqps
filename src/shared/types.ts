@@ -1,5 +1,6 @@
 export type RoleType = 'super_admin' | 'admin' | 'teacher' | 'homeroom';
 export type GenderGroup = 'L' | 'P';
+export type ClassGenderGroup = 'L' | 'P' | 'LP';
 
 export type CompetencyMethod = 'auto' | 'manual' | 'auto_edited';
 export type RankingMethod = 'auto' | 'manual' | 'auto_edited';
@@ -213,7 +214,7 @@ export interface UserSession {
   teacherAssignments: Array<{
     classId: number;
     className: string;
-    genderGroup?: 'L' | 'P';
+    genderGroup?: ClassGenderGroup;
     subjectId: number;
     subjectName: string;
   }>;
@@ -273,7 +274,7 @@ export interface SemesterDTO {
 export interface ClassDTO {
   id: number;
   name: string;
-  genderGroup: 'L' | 'P';
+  genderGroup: ClassGenderGroup;
   pesantrenLevel: string;
   levelOrder: number;
   academicYearId: number;
@@ -353,7 +354,7 @@ export interface TeacherDTO {
     id: number;
     classId: number;
     className: string;
-    genderGroup?: 'L' | 'P';
+    genderGroup?: ClassGenderGroup;
     subjectId: number;
     subjectName: string;
   }>;
@@ -361,7 +362,7 @@ export interface TeacherDTO {
     id: number;
     classId: number;
     className: string;
-    genderGroup?: 'L' | 'P';
+    genderGroup?: ClassGenderGroup;
   }>;
 }
 
@@ -442,7 +443,7 @@ export interface ReportCardSummaryDTO {
   gender: 'L' | 'P';
   classId: number;
   className: string;
-  genderGroup: 'L' | 'P';
+  genderGroup: ClassGenderGroup;
   pesantrenClass: string;
   generalClass?: string;
   semesterId: number;
@@ -468,7 +469,7 @@ export interface FullReportCardDTO {
   classInfo: {
     id: number;
     name: string;
-    genderGroup?: 'L' | 'P';
+    genderGroup?: ClassGenderGroup;
     pesantrenLevel: string;
     homeroomTeacherName: string;
   };
@@ -558,7 +559,7 @@ export interface DashboardDataDTO {
   classProgress: Array<{
     classId: number;
     className: string;
-    genderGroup: 'L' | 'P';
+    genderGroup: ClassGenderGroup;
     homeroomName: string;
     studentCount: number;
     filled: number;

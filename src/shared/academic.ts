@@ -1,4 +1,10 @@
-import type { AppSettings, CompetencyTemplateDTO, FullReportCardDTO, GradeCategoryDTO } from './types.ts';
+import type {
+  AppSettings,
+  ClassGenderGroup,
+  CompetencyTemplateDTO,
+  FullReportCardDTO,
+  GradeCategoryDTO,
+} from './types.ts';
 
 export const APP_VERSION = '1.3.2';
 
@@ -109,12 +115,65 @@ export function getStudentNis(student: {
   return (student.nis || student.nism || student.nisn || '').trim();
 }
 
-export function getGenderGroupLabel(gender: 'L' | 'P' | string | undefined): string {
-  return gender === 'P' ? 'Santri Perempuan' : 'Santri Laki-laki';
+export function isCombinedClassName(name: string | null | undefined): boolean {
+  const n = (name || '').trim().toLowerCase();
+  if (!n) return false;
+  const hasIkhwan = /\bikhwan\b/.test(n) || /\bputra\b/.test(n) || /\blaki\b/.test(n);
+  const hasAkhwat = /\bakhwat\b/.test(n) || /\bputri\b/.test(n) || /\bperempuan\b/.test(n);
+  if (hasIkhwan && hasAkhwat) return true;
+  if (/\bgabungan\b/.test(n)) return true;
+  if (/\bl\s*[\/&+]\s*p\b/.test(n)) return true;
+  return false;
 }
 
-export function getGenderGroupShort(gender: 'L' | 'P' | string | undefined): string {
-  return gender === 'P' ? 'Perempuan' : 'Laki-laki';
+export function normalizeClassGenderGroup(raw: unknown): ClassGenderGroup {
+  const s = String(raw || '').trim().toLowerCase();
+  if (
+    s === 'lp' ||
+    s === 'l/p' ||
+    s === 'l&p' ||
+    s === 'l & p' ||
+    s === 'gabungan' ||
+    s === 'campuran' ||
+    s === 'ikhwan & akhwat' ||
+    s === 'ikhwan dan akhwat' ||
+    (s.includes('ikhwan') && s.includes('akhwat')) ||
+    (s.includes('putra') && s.includes('putri')) ||
+    (s.includes('laki') && s.includes('perempuan'))
+  ) {
+    return 'LP';
+  }
+  if (
+    s === 'p' ||
+    s.startsWith('perempuan') ||
+    s.startsWith('putri') ||
+    s.startsWith('akhwat') ||
+    s === 'f' ||
+    s === 'female'
+  ) {
+    return 'P';
+  }
+  return 'L';
+}
+
+export function classMatchesGenderTab(
+  classGenderGroup: string | null | undefined,
+  tab: 'L' | 'P'
+): boolean {
+  const g = normalizeClassGenderGroup(classGenderGroup);
+  return g === 'LP' || g === tab;
+}
+
+export function getGenderGroupLabel(gender: 'L' | 'P' | 'LP' | string | undefined): string {
+  const g = normalizeClassGenderGroup(gender);
+  if (g === 'LP') return 'Santri Ikhwan & Akhwat';
+  return g === 'P' ? 'Santri Perempuan' : 'Santri Laki-laki';
+}
+
+export function getGenderGroupShort(gender: 'L' | 'P' | 'LP' | string | undefined): string {
+  const g = normalizeClassGenderGroup(gender);
+  if (g === 'LP') return 'Ikhwan & Akhwat';
+  return g === 'P' ? 'Perempuan' : 'Laki-laki';
 }
 
 export function sanitizeFileSegment(text: string): string {
@@ -144,7 +203,7 @@ export function buildSingleReportFileName(
 
 export function buildBulkReportFileName(
   className: string,
-  genderGroup: 'L' | 'P' | 'ALL' | string,
+  genderGroup: 'L' | 'P' | 'LP' | 'ALL' | string,
   semester: string | number,
   academicYearName: string,
   ext: 'pdf' | 'docx' | 'xlsx' | 'zip'
@@ -152,7 +211,11 @@ export function buildBulkReportFileName(
   const c = sanitizeFileSegment(className || 'SemuaKelas');
   const gNorm = (genderGroup || '').trim().toLowerCase();
   const g =
-    gNorm === 'l' || gNorm.includes('laki') || gNorm.includes('putra')
+    gNorm === 'lp' ||
+    gNorm.includes('gabungan') ||
+    (gNorm.includes('ikhwan') && gNorm.includes('akhwat'))
+      ? 'Ikhwan_Akhwat'
+      : gNorm === 'l' || gNorm.includes('laki') || gNorm.includes('putra')
       ? 'Santri_Laki-laki'
       : gNorm === 'p' || gNorm.includes('perempuan') || gNorm.includes('putri')
       ? 'Santri_Perempuan'

@@ -27,10 +27,12 @@ import {
 } from '../db/schema.ts';
 import {
   checkReportF4Fit,
+  classMatchesGenderTab,
   generateCompetencyText,
   generateRankProgressText,
   getStudentNis,
   getUniqueSortedGradeCategories,
+  normalizeClassGenderGroup,
 } from '../shared/academic.ts';
 import {
   type AuthRequest,
@@ -1249,7 +1251,7 @@ academicRouter.get('/reports', requireAuth, async (req: AuthRequest, res) => {
       targetClasses = targetClasses.filter((c) => c.id === classId);
     }
     if (genderFilter === 'L' || genderFilter === 'P') {
-      targetClasses = targetClasses.filter((c) => (c.genderGroup || 'L') === genderFilter);
+      targetClasses = targetClasses.filter((c) => classMatchesGenderTab(c.genderGroup, genderFilter));
     }
 
     const [rcRows, rankRows, noteRows, promoRows, verRows] = await Promise.all([
@@ -1273,8 +1275,9 @@ academicRouter.get('/reports', requireAuth, async (req: AuthRequest, res) => {
     for (const cls of targetClasses) {
       const classStudents = await getClassStudentsForYear(cls.id, sem.academicYearId);
       const classSubjs = await getClassSubjectsOrdered(cls.id);
+      const clsGender = normalizeClassGenderGroup(cls.genderGroup);
       for (const { student, pesantrenClass, generalClass } of classStudents) {
-        if (genderFilter === 'L' || genderFilter === 'P') {
+        if ((genderFilter === 'L' || genderFilter === 'P') && (!classId || clsGender !== 'LP')) {
           if ((student.gender || 'L') !== genderFilter) continue;
         }
         const stuNis = getStudentNis(student);
@@ -1304,7 +1307,7 @@ academicRouter.get('/reports', requireAuth, async (req: AuthRequest, res) => {
           gender: (student.gender === 'P' ? 'P' : 'L') as 'L' | 'P',
           classId: cls.id,
           className: cls.name,
-          genderGroup: (cls.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+          genderGroup: normalizeClassGenderGroup(cls.genderGroup),
           pesantrenClass: pesantrenClass || cls.pesantrenLevel || 'IV (Empat)',
           generalClass: generalClass || student.generalClass || '',
           semesterId,
@@ -1403,7 +1406,10 @@ academicRouter.post('/reports/bulk-full', requireAuth, async (req: AuthRequest, 
           .orderBy(asc(classes.levelOrder), asc(classes.name));
         const allowedClasses = yearClasses.filter((c) => {
           if (!canManageClass(req, c.id)) return false;
-          if ((genderGroup === 'L' || genderGroup === 'P') && (c.genderGroup || 'L') !== genderGroup) {
+          if (
+            (genderGroup === 'L' || genderGroup === 'P') &&
+            !classMatchesGenderTab(c.genderGroup, genderGroup)
+          ) {
             return false;
           }
           return true;
@@ -2073,7 +2079,7 @@ academicRouter.post('/backup/restore', requireAuth, requireRole(['super_admin'])
               id: Number(c.id),
               academicYearId: Number(c.academicYearId),
               name: String(c.name),
-              genderGroup: c.genderGroup === 'P' ? 'P' : 'L',
+              genderGroup: normalizeClassGenderGroup(c.genderGroup),
               pesantrenLevel: String(c.pesantrenLevel || 'IV (Empat)'),
               levelOrder: Number(c.levelOrder || 1),
               isActive: c.isActive !== false,
@@ -2083,7 +2089,7 @@ academicRouter.post('/backup/restore', requireAuth, requireRole(['super_admin'])
               target: classes.id,
               set: {
                 name: String(c.name),
-                genderGroup: c.genderGroup === 'P' ? 'P' : 'L',
+                genderGroup: normalizeClassGenderGroup(c.genderGroup),
                 pesantrenLevel: String(c.pesantrenLevel || 'IV (Empat)'),
                 levelOrder: Number(c.levelOrder || 1),
                 isActive: c.isActive !== false,
@@ -2366,7 +2372,7 @@ academicRouter.post('/backup/snapshots/:id/restore', requireAuth, requireRole(['
               id: Number(c.id),
               academicYearId: Number(c.academicYearId),
               name: String(c.name),
-              genderGroup: c.genderGroup === 'P' ? 'P' : 'L',
+              genderGroup: normalizeClassGenderGroup(c.genderGroup),
               pesantrenLevel: String(c.pesantrenLevel || 'IV (Empat)'),
               levelOrder: Number(c.levelOrder || 1),
               isActive: c.isActive !== false,

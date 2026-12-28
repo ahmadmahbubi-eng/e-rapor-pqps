@@ -15,7 +15,7 @@ import {
   auditLogs,
   settings,
 } from '../db/schema.ts';
-import { DEFAULT_APP_SETTINGS } from '../shared/academic.ts';
+import { DEFAULT_APP_SETTINGS, normalizeClassGenderGroup } from '../shared/academic.ts';
 import type {
   AppSettings,
   BackupHistoryEntryDTO,
@@ -445,7 +445,7 @@ export async function buildUserSession(
     assignments = taRows.map((a) => ({
       classId: a.classId,
       className: a.className,
-      genderGroup: (a.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
+      genderGroup: normalizeClassGenderGroup(a.genderGroup),
       subjectId: a.subjectId,
       subjectName: a.subjectName,
     }));

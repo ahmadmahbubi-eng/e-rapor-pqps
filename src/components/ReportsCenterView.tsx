@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
-import { formatDecimalID, getStudentNis } from '../shared/academic.ts';
+import {
+  classMatchesGenderTab,
+  formatDecimalID,
+  getGenderGroupShort,
+  getStudentNis,
+} from '../shared/academic.ts';
 import type {
   AcademicYearDTO,
   AppSettings,
@@ -190,11 +195,11 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
   }, [classes, effectiveSemester, isAdmin, session]);
 
   const maleClassCount = useMemo(
-    () => allAllowedClasses.filter((c) => (c.genderGroup || 'L') === 'L').length,
+    () => allAllowedClasses.filter((c) => classMatchesGenderTab(c.genderGroup, 'L')).length,
     [allAllowedClasses]
   );
   const femaleClassCount = useMemo(
-    () => allAllowedClasses.filter((c) => c.genderGroup === 'P').length,
+    () => allAllowedClasses.filter((c) => classMatchesGenderTab(c.genderGroup, 'P')).length,
     [allAllowedClasses]
   );
 
@@ -207,7 +212,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
   }, [genderTab, maleClassCount, femaleClassCount]);
 
   const scopedClasses = useMemo(
-    () => allAllowedClasses.filter((c) => (c.genderGroup || 'L') === genderTab),
+    () => allAllowedClasses.filter((c) => classMatchesGenderTab(c.genderGroup, genderTab)),
     [allAllowedClasses, genderTab]
   );
 
@@ -415,7 +420,12 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
 
     const body: Record<string, unknown> = { semesterId: effectiveSemester.id };
     let classLabel = currentClass?.name || 'Kelas';
-    let genderLabel = genderTab === 'P' ? 'Perempuan' : 'Laki-laki';
+    let genderLabel =
+      currentClass?.genderGroup === 'LP'
+        ? 'Ikhwan_Akhwat'
+        : genderTab === 'P'
+        ? 'Perempuan'
+        : 'Laki-laki';
 
     if (scope === 'selected') {
       body.classId = selectedClassId;
@@ -958,11 +968,17 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
             ) : (
               scopedClasses.map((c) => (
                 <option key={c.id} value={c.id}>
-                  Kelas {c.name} ({c.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'})
+                  Kelas {c.name} ({getGenderGroupShort(c.genderGroup)})
                 </option>
               ))
             )}
           </select>
+
+          {currentClass?.genderGroup === 'LP' && (
+            <span className="text-xs px-3 py-2 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-800 font-medium">
+              Kelas Gabungan Ikhwan &amp; Akhwat · Peringkat &amp; rekap mencakup seluruh santri
+            </span>
+          )}
 
           {!isAdmin && selectedClassId > 0 && !canManage && (
             <span className="text-xs px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 font-medium">

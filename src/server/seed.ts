@@ -105,6 +105,146 @@ async function ensureAdditiveV130Schema() {
   }
 }
 
+export const PREDIKAT_V132_MIGRATED_KEY = 'predikat_v1_3_2_migrated';
+
+/**
+ * Membersihkan duplikasi `grade_categories` (akibat cold start paralel di serverless)
+ * serta menyelaraskan rentang/label default lama ke format resmi rapor v1.3.2 satu kali.
+ * Aman dijalankan berulang kali dan TIDAK menghapus template khusus atau nilai santri.
+ */
+export async function ensureGradeCategoriesCleanAndAligned() {
+  try {
+    await db.transaction(async (tx) => {
+      // Kunci transaksi agar dua lambda serverless yang cold-start bersamaan tidak saling menumpuk data
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(73920132)`);
+
+      const existing = await tx.select().from(gradeCategories);
+      if (existing.length === 0) {
+        await tx.insert(gradeCategories).values(
+          DEFAULT_GRADE_CATEGORIES.map((c) => ({
+            minScore: c.minScore,
+            maxScore: c.maxScore,
+            label: c.label,
+            predicateCode: c.predicateCode,
+            sortOrder: c.sortOrder,
+          }))
+        );
+        await tx
+          .insert(settings)
+          .values({ key: PREDIKAT_V132_MIGRATED_KEY, valueJson: 'true' })
+          .onConflictDoUpdate({
+            target: settings.key,
+            set: { valueJson: 'true' },
+          });
+        return;
+      }
+
+      // 1. Deduplikasi grade_categories per predicate_code (pertahankan id terkecil)
+      const byCode = new Map<string, typeof existing>();
+      for (const row of existing) {
+        const code = (row.predicateCode || '').trim().toUpperCase();
+        const arr = byCode.get(code) || [];
+        arr.push(row);
+        byCode.set(code, arr);
+      }
+
+      for (const [code, rows] of byCode.entries()) {
+        if (!code || rows.length <= 1) continue;
+        rows.sort((a, b) => a.id - b.id);
+        const keep = rows[0];
+        const dupIds = rows.slice(1).map((r) => r.id);
+
+        // Pindahkan referensi template ke id utama agar tidak ada template yang hilang
+        await tx
+          .update(competencyTemplates)
+          .set({ categoryId: keep.id })
+          .where(inArray(competencyTemplates.categoryId, dupIds));
+
+        await tx.delete(gradeCategories).where(inArray(gradeCategories.id, dupIds));
+      }
+
+      // 2. Deduplikasi template global (subject_id IS NULL) per category_id
+      const globalTpls = await tx
+        .select()
+        .from(competencyTemplates)
+        .where(sql`${competencyTemplates.subjectId} IS NULL`);
+      const tplByCat = new Map<number, typeof globalTpls>();
+      for (const t of globalTpls) {
+        const arr = tplByCat.get(t.categoryId) || [];
+        arr.push(t);
+        tplByCat.set(t.categoryId, arr);
+      }
+      for (const list of tplByCat.values()) {
+        if (list.length <= 1) continue;
+        list.sort((a, b) => a.id - b.id);
+        const dupTplIds = list.slice(1).map((t) => t.id);
+        await tx.delete(competencyTemplates).where(inArray(competencyTemplates.id, dupTplIds));
+      }
+
+      // 3. Migrasi satu kali format Keterangan Nilai ke v1.3.2
+      const flagRows = await tx
+        .select()
+        .from(settings)
+        .where(eq(settings.key, PREDIKAT_V132_MIGRATED_KEY))
+        .limit(1);
+      const alreadyMigrated = flagRows[0]?.valueJson === 'true';
+
+      if (!alreadyMigrated) {
+        for (const def of DEFAULT_GRADE_CATEGORIES) {
+          await tx
+            .update(gradeCategories)
+            .set({
+              minScore: def.minScore,
+              maxScore: def.maxScore,
+              label: def.label,
+              sortOrder: def.sortOrder,
+            })
+            .where(sql`UPPER(TRIM(${gradeCategories.predicateCode})) = ${def.predicateCode}`);
+        }
+
+        const catD = (
+          await tx
+            .select()
+            .from(gradeCategories)
+            .where(sql`UPPER(TRIM(${gradeCategories.predicateCode})) = 'D'`)
+            .limit(1)
+        )[0];
+        if (catD) {
+          await tx
+            .update(competencyTemplates)
+            .set({ templateText: DEFAULT_COMPETENCY_BY_PREDICATE.D })
+            .where(
+              sql`${competencyTemplates.categoryId} = ${catD.id} AND ${competencyTemplates.subjectId} IS NULL AND ${competencyTemplates.templateText} = 'Alhamdulillah, kemampuan {mapel} Ananda semester ini masih perlu diperbaiki dan ditingkatkan.'`
+            );
+        }
+
+        await tx
+          .insert(settings)
+          .values({ key: PREDIKAT_V132_MIGRATED_KEY, valueJson: 'true' })
+          .onConflictDoUpdate({
+            target: settings.key,
+            set: { valueJson: 'true' },
+          });
+      }
+    });
+
+    // 4. Indeks unik sebagai pengaman permanen (non-fatal jika role DB terbatas)
+    try {
+      await db.execute(sql`
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_grade_categories_predicate_code
+        ON grade_categories ((UPPER(TRIM(predicate_code))))
+      `);
+    } catch {
+      // Abaikan bila role DB tidak punya hak DDL
+    }
+  } catch (err) {
+    console.warn(
+      'Catatan sinkronisasi grade_categories v1.3.2 (non-fatal):',
+      err instanceof Error ? err.message : ''
+    );
+  }
+}
+
 async function runCoreSetup() {
   await ensureAdditiveV130Schema();
 
@@ -125,26 +265,16 @@ async function runCoreSetup() {
       .onConflictDoNothing();
   }
 
-  // 2. Rentang predikat nilai default
-  let cats = await db.select().from(gradeCategories);
-  if (cats.length === 0) {
-    cats = await db
-      .insert(gradeCategories)
-      .values(
-        DEFAULT_GRADE_CATEGORIES.map((c) => ({
-          minScore: c.minScore,
-          maxScore: c.maxScore,
-          label: c.label,
-          predicateCode: c.predicateCode,
-          sortOrder: c.sortOrder,
-        }))
-      )
-      .returning();
-  }
+  // 2. Rentang predikat nilai default — dilindungi advisory lock agar cold start paralel tidak pernah membuat duplikat
+  await ensureGradeCategoriesCleanAndAligned();
 
-  // 3. Template capaian kompetensi global default
-  const existingTpls = await db.select().from(competencyTemplates).limit(1);
-  if (existingTpls.length === 0) {
+  // 3. Template capaian kompetensi global default (dipastikan unik per kategori)
+  const cats = await db.select().from(gradeCategories);
+  const existingGlobalTpls = await db
+    .select()
+    .from(competencyTemplates)
+    .where(sql`${competencyTemplates.subjectId} IS NULL`);
+  if (existingGlobalTpls.length === 0) {
     for (const cat of cats) {
       const tpl =
         DEFAULT_COMPETENCY_BY_PREDICATE[cat.predicateCode] ||

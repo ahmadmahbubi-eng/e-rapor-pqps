@@ -22,6 +22,7 @@ import {
   calculateValidAverage,
   computeCompetitionRankings,
   generateRankProgressText,
+  getReportLegendCategories,
   getStudentNis,
 } from '../shared/academic.ts';
 import { getAppSettings } from './auth.ts';
@@ -342,6 +343,7 @@ export async function buildFullReportCard(
         const frozen = JSON.parse(latestVer.snapshotJson) as FullReportCardDTO;
         return {
           ...frozen,
+          gradeCategories: getReportLegendCategories(frozen.gradeCategories || []),
           reportStatus: (lockedRc.status as ReportStatus) || 'sudah_difinalisasi',
           isLocked: true,
           finalizedAt: lockedRc.finalizedAt ? lockedRc.finalizedAt.toISOString() : frozen.finalizedAt,
@@ -565,7 +567,7 @@ export async function buildFullReportCard(
     reportStatus: (rcRow?.status as ReportStatus) || 'belum_diisi',
     isLocked: rcRow?.isLocked ?? false,
     finalizedAt: rcRow?.finalizedAt ? rcRow.finalizedAt.toISOString() : null,
-    gradeCategories: cats,
+    gradeCategories: getReportLegendCategories(cats),
     settings: appSettings,
   };
 }
@@ -701,6 +703,7 @@ export async function buildBulkFullReportCards(
       if (frozen) {
         results.push({
           ...frozen,
+          gradeCategories: getReportLegendCategories(frozen.gradeCategories || []),
           reportStatus: (rcRow.status as ReportStatus) || 'sudah_difinalisasi',
           isLocked: true,
           finalizedAt: rcRow.finalizedAt ? rcRow.finalizedAt.toISOString() : frozen.finalizedAt,
@@ -824,7 +827,7 @@ export async function buildBulkFullReportCards(
       reportStatus: (rcRow?.status as ReportStatus) || 'belum_diisi',
       isLocked: rcRow?.isLocked ?? false,
       finalizedAt: rcRow?.finalizedAt ? rcRow.finalizedAt.toISOString() : null,
-      gradeCategories: cats as GradeCategoryDTO[],
+      gradeCategories: getReportLegendCategories(cats as GradeCategoryDTO[]),
       settings: appSettings,
     });
   }

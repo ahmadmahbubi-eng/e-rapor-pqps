@@ -7,6 +7,7 @@ import {
   buildBulkReportFileName,
   buildSingleReportFileName,
   formatDecimalID,
+  getReportLegendCategories,
   getStudentNis,
 } from '../shared/academic.ts';
 import type { FullReportCardDTO } from '../shared/types.ts';
@@ -327,9 +328,7 @@ function addReportWorksheet(
   ws.getCell(`A${rowIdx}`).font = { name: 'Georgia', size: 8.5, bold: true };
   ws.getRow(rowIdx).height = 15;
   rowIdx++;
-  const sortedCats = [...report.gradeCategories].sort(
-    (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.minScore - b.minScore
-  );
+  const sortedCats = getReportLegendCategories(report.gradeCategories);
   const col1Cats = sortedCats.slice(0, 2);
   const col2Cats = sortedCats.slice(2, 4);
   for (let i = 0; i < Math.max(col1Cats.length, col2Cats.length); i++) {

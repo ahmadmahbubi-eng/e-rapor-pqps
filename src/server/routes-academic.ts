@@ -30,6 +30,7 @@ import {
   generateCompetencyText,
   generateRankProgressText,
   getStudentNis,
+  getUniqueSortedGradeCategories,
 } from '../shared/academic.ts';
 import {
   type AuthRequest,
@@ -1705,7 +1706,7 @@ academicRouter.put('/settings/grade-categories', requireAuth, requireRole(['admi
     }
     const updated = await db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder));
     broadcastEvent('settings:updated', {});
-    res.json(updated);
+    res.json(getUniqueSortedGradeCategories(updated));
   } catch (error) {
     console.error('Update grade categories error:', error);
     res.status(500).json({ error: 'Gagal menyimpan rentang predikat.' });

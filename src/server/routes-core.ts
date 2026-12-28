@@ -22,7 +22,7 @@ import {
   userRoles,
   userSessions,
 } from '../db/schema.ts';
-import { getStudentNis } from '../shared/academic.ts';
+import { getStudentNis, getUniqueSortedGradeCategories } from '../shared/academic.ts';
 import {
   type AuthRequest,
   buildUserSession,
@@ -1252,7 +1252,7 @@ coreRouter.get('/context', requireAuth, async (req: AuthRequest, res) => {
       semesters: enrichedSemesters,
       classes: enrichedClasses,
       subjects: enrichedSubjects,
-      gradeCategories: cats,
+      gradeCategories: getUniqueSortedGradeCategories(cats),
       competencyTemplates: tpls,
       settings: appSettings,
     });

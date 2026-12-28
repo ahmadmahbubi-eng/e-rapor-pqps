@@ -7,6 +7,7 @@ import {
   buildBulkReportFileName,
   buildSingleReportFileName,
   formatDecimalID,
+  getReportLegendCategories,
   getStudentNis,
 } from '../shared/academic.ts';
 import type { FullReportCardDTO } from '../shared/types.ts';
@@ -640,9 +641,7 @@ export async function buildReportWordBuffer(
     }
 
     // 7. KETERANGAN NILAI
-    const cats = [...report.gradeCategories].sort(
-      (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.minScore - b.minScore
-    );
+    const cats = getReportLegendCategories(report.gradeCategories);
     const col1Cats = cats.slice(0, 2);
     const col2Cats = cats.slice(2, 4);
     const catRows: Array<InstanceType<typeof TableRow>> = [];

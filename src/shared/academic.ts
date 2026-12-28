@@ -182,6 +182,99 @@ export function getGradeCategory(
   return sorted[sorted.length - 1];
 }
 
+/**
+ * Menghapus duplikasi kategori predikat berdasarkan `predicateCode` (A/B/C/D)
+ * yang dapat terjadi akibat seeding paralel pada cold start serverless,
+ * lalu mengurutkannya sesuai `sortOrder` & `minScore`.
+ */
+export function getUniqueSortedGradeCategories(
+  categories: GradeCategoryDTO[]
+): GradeCategoryDTO[] {
+  if (!Array.isArray(categories) || categories.length === 0) {
+    return DEFAULT_GRADE_CATEGORIES.map((c, idx) => ({
+      id: idx + 1,
+      minScore: c.minScore,
+      maxScore: c.maxScore,
+      label: c.label,
+      predicateCode: c.predicateCode,
+      sortOrder: c.sortOrder,
+    }));
+  }
+
+  const defaultByCode = new Map<string, (typeof DEFAULT_GRADE_CATEGORIES)[number]>(
+    DEFAULT_GRADE_CATEGORIES.map((d) => [d.predicateCode.toUpperCase(), d])
+  );
+  const byKey = new Map<string, GradeCategoryDTO>();
+
+  for (const cat of categories) {
+    const code = (cat.predicateCode || '').trim().toUpperCase();
+    const key = code || `${cat.minScore}-${cat.maxScore}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, cat);
+      continue;
+    }
+    const def = defaultByCode.get(code);
+    const catMatchesDef =
+      Boolean(def) &&
+      cat.minScore === def!.minScore &&
+      cat.maxScore === def!.maxScore &&
+      cat.label.trim().toLowerCase() === def!.label.toLowerCase();
+    const existingMatchesDef =
+      Boolean(def) &&
+      existing.minScore === def!.minScore &&
+      existing.maxScore === def!.maxScore &&
+      existing.label.trim().toLowerCase() === def!.label.toLowerCase();
+    if (catMatchesDef && !existingMatchesDef) {
+      byKey.set(key, cat);
+    } else if (catMatchesDef === existingMatchesDef && (cat.id ?? 0) < (existing.id ?? 0)) {
+      byKey.set(key, cat);
+    }
+  }
+
+  return Array.from(byKey.values()).sort(
+    (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.minScore - b.minScore
+  );
+}
+
+/**
+ * Mengembalikan tepat 4 entri Keterangan Nilai unik untuk pratinjau/cetak rapor.
+ * Bila data masih berupa bawaan lama (mis. "0–60 Perlu Perbaikan" / "86–100 Sangat Baik"
+ * termasuk pada snapshot rapor lama), otomatis dinormalisasi ke format resmi pondok:
+ *   50 – 60 = Tidak Lulus | 76 – 85 = Baik
+ *   61 – 75 = Cukup       | 86 – 99 = Sangat Baik
+ */
+export function getReportLegendCategories(
+  categories: GradeCategoryDTO[]
+): GradeCategoryDTO[] {
+  const unique = getUniqueSortedGradeCategories(categories);
+  return unique.map((cat) => {
+    const code = (cat.predicateCode || '').trim().toUpperCase();
+    const labelNorm = (cat.label || '').trim().toLowerCase();
+    if (
+      code === 'D' &&
+      (labelNorm === 'perlu perbaikan' || (cat.minScore === 0 && cat.maxScore === 60))
+    ) {
+      return { ...cat, minScore: 50, maxScore: 60, label: 'Tidak Lulus', sortOrder: 1 };
+    }
+    if (code === 'C' && cat.minScore === 61 && cat.maxScore === 75 && labelNorm === 'cukup') {
+      return { ...cat, sortOrder: 2 };
+    }
+    if (code === 'B' && cat.minScore === 76 && cat.maxScore === 85 && labelNorm === 'baik') {
+      return { ...cat, sortOrder: 3 };
+    }
+    if (
+      code === 'A' &&
+      cat.minScore === 86 &&
+      cat.maxScore === 100 &&
+      labelNorm === 'sangat baik'
+    ) {
+      return { ...cat, maxScore: 99, sortOrder: 4 };
+    }
+    return cat;
+  }).sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.minScore - b.minScore);
+}
+
 export function generateCompetencyText(
   score: number | null | undefined,
   subjectId: number,

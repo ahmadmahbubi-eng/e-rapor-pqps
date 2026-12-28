@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { downloadSingleReportPDF } from '../lib/pdfGenerator.ts';
+import { getReportLegendCategories } from '../shared/academic.ts';
 import type { AppSettings, FullReportCardDTO, GradeCategoryDTO, SubjectDTO } from '../shared/types.ts';
 import { Eye, FileDown } from 'lucide-react';
 
@@ -309,9 +310,7 @@ export const SettingsReportPreview: React.FC<SettingsReportPreviewProps> = ({
           <p className="font-bold mb-0.5">Keterangan Nilai :</p>
           <div className="grid grid-cols-2 max-w-[260px] gap-y-0.5 pl-0.5 font-mono-num">
             {(() => {
-              const sorted = [...gradeCategories].sort(
-                (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.minScore - b.minScore
-              );
+              const sorted = getReportLegendCategories(gradeCategories);
               const c1 = sorted.slice(0, 2);
               const c2 = sorted.slice(2, 4);
               return c1.map((cat, idx) => (

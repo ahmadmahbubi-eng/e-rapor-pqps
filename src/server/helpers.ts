@@ -831,3 +831,69 @@ export async function buildBulkFullReportCards(
 
   return results;
 }
+
+/**
+ * Menentukan daftar mata pelajaran awal untuk kelas baru.
+ * Khusus kelas Tahsin (Ikhwan/Akhwat), bila sudah ada kelas Tahsin lain
+ * yang sudah dipetakan (diutamakan kelas Perempuan / Akhwat), maka gunakan
+ * daftar mata pelajaran tersebut agar konsisten dan tidak otomatis terisi semua 16 mapel.
+ */
+export async function resolveDefaultSubjectIdsForNewClass(
+  executor: Pick<typeof db, 'select'>,
+  className: string,
+  allActiveSubjects: Array<{ id: number; displayOrder: number }>
+): Promise<Array<{ subjectId: number; displayOrder: number }>> {
+  const isTahsin = className.trim().toLowerCase().includes('tahsin');
+  if (isTahsin) {
+    const existingClasses = await executor
+      .select({ id: classes.id, name: classes.name, genderGroup: classes.genderGroup })
+      .from(classes);
+    const tahsinClasses = existingClasses.filter((c) =>
+      c.name.trim().toLowerCase().includes('tahsin')
+    );
+    if (tahsinClasses.length > 0) {
+      const tahsinIds = tahsinClasses.map((c) => c.id);
+      const csRows = await executor
+        .select({
+          classId: classSubjects.classId,
+          subjectId: classSubjects.subjectId,
+          displayOrder: classSubjects.displayOrder,
+        })
+        .from(classSubjects)
+        .where(inArray(classSubjects.classId, tahsinIds));
+
+      const activeIdSet = new Set(allActiveSubjects.map((s) => s.id));
+      const orderMap = new Map(allActiveSubjects.map((s) => [s.id, s.displayOrder]));
+      const byClass = new Map<number, Array<{ subjectId: number; displayOrder: number }>>();
+      for (const r of csRows) {
+        if (!activeIdSet.has(r.subjectId)) continue;
+        const arr = byClass.get(r.classId) || [];
+        arr.push({
+          subjectId: r.subjectId,
+          displayOrder: r.displayOrder || orderMap.get(r.subjectId) || 1,
+        });
+        byClass.set(r.classId, arr);
+      }
+
+      // Utamakan kelas Tahsin Perempuan (Akhwat), lalu yang jumlah mapelnya paling ringkas (> 0)
+      const ranked = tahsinClasses
+        .map((c) => ({ cls: c, list: byClass.get(c.id) || [] }))
+        .filter((item) => item.list.length > 0)
+        .sort((a, b) => {
+          const aIsP = a.cls.genderGroup === 'P' ? 0 : 1;
+          const bIsP = b.cls.genderGroup === 'P' ? 0 : 1;
+          if (aIsP !== bIsP) return aIsP - bIsP;
+          return a.list.length - b.list.length;
+        });
+
+      if (ranked.length > 0) {
+        return ranked[0].list.sort((a, b) => a.displayOrder - b.displayOrder);
+      }
+    }
+  }
+
+  return allActiveSubjects.map((s) => ({
+    subjectId: s.id,
+    displayOrder: s.displayOrder,
+  }));
+}

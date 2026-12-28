@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   apiRequest,
   ApiError,
@@ -144,7 +144,23 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error' | 'draft'>('idle');
   const [saveMessage, setSaveMessage] = useState('');
   const [manualOverridePrompt, setManualOverridePrompt] = useState(false);
-  const [studentGradesMap, setStudentGradesMap] = useState<Map<number, GradeDTO>>(new Map());
+  const [loadedStudentGrades, setLoadedStudentGrades] = useState<{
+    key: string;
+    map: Map<number, GradeDTO>;
+  }>({ key: '', map: new Map() });
+  const [isIndividualDirty, setIsIndividualDirty] = useState(false);
+
+  // Refs to prevent realtime polling from wiping unsaved typing
+  const activeFormKeyRef = useRef<string>('');
+  const hydratedGradeSigRef = useRef<string>('');
+  const isIndividualDirtyRef = useRef<boolean>(false);
+  const competencyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const batchContextKeyRef = useRef<string>('');
+  const markIndividualDirty = () => {
+    isIndividualDirtyRef.current = true;
+    setIsIndividualDirty(true);
+    setSaveState('idle');
+  };
 
   // Conflict modal state
   const [conflictState, setConflictState] = useState<{
@@ -251,19 +267,22 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
     }
   }, [studentAllowedSubjects, selectedSubjectId]);
 
+  const selectedSemesterId = selectedSemester?.id ?? 0;
+
   // Load existing grades for selected student in selectedSemester
   useEffect(() => {
-    if (!selectedStudent || !selectedSemester) return;
+    if (!selectedStudentId || !selectedSemesterId) return;
     let cancelled = false;
+    const reqKey = `${selectedSemesterId}:${selectedStudentId}`;
     const fetchStudentGrades = async () => {
       try {
         const list = await apiRequest<GradeDTO[]>(
-          `/grades?semesterId=${selectedSemester.id}&studentId=${selectedStudent.id}`
+          `/grades?semesterId=${selectedSemesterId}&studentId=${selectedStudentId}`
         );
         if (cancelled) return;
         const map = new Map<number, GradeDTO>();
         for (const g of list) map.set(g.subjectId, g);
-        setStudentGradesMap(map);
+        setLoadedStudentGrades({ key: reqKey, map });
       } catch (err) {
         console.error(err);
       }
@@ -272,15 +291,49 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedStudent, selectedSemester, realtimeTick]);
+  }, [selectedStudentId, selectedSemesterId, realtimeTick]);
 
-  // Populate individual form when student / subject / gradesMap updates
+  // Populate individual form ONLY when switching student/subject/semester or when clean server data changes
   useEffect(() => {
-    if (!selectedStudent || !selectedSubjectId) return;
-    const g = studentGradesMap.get(selectedSubjectId);
-    setManualOverridePrompt(false);
-    setSaveState('idle');
-    setSaveMessage('');
+    if (!selectedStudentId || !selectedSubjectId || !selectedSemesterId) return;
+    const studentSemKey = `${selectedSemesterId}:${selectedStudentId}`;
+    const formKey = `${studentSemKey}:${selectedSubjectId}`;
+    const isNewSelection = activeFormKeyRef.current !== formKey;
+    const hasFreshDataForStudent = loadedStudentGrades.key === studentSemKey;
+    const g = hasFreshDataForStudent ? loadedStudentGrades.map.get(selectedSubjectId) : undefined;
+    const gradeSig = g
+      ? `${g.id}:${g.version}:${g.score ?? ''}:${g.isNotApplicable ? 1 : 0}:${g.competencyMethod}:${g.competencyText}:${g.advice}:${g.isLocked ? 1 : 0}`
+      : hasFreshDataForStudent
+      ? 'empty'
+      : 'loading';
+
+    if (isNewSelection) {
+      activeFormKeyRef.current = formKey;
+      isIndividualDirtyRef.current = false;
+      setIsIndividualDirty(false);
+      setManualOverridePrompt(false);
+      setSaveState('idle');
+      setSaveMessage('');
+      if (!hasFreshDataForStudent) {
+        hydratedGradeSigRef.current = 'loading';
+        setScoreStr('');
+        setIsNA(false);
+        setCompetencyText('');
+        setCompetencyMethod('auto');
+        setAdvice('');
+        setGradeVersion(1);
+        setGradeLocked(false);
+        return;
+      }
+    } else if (isIndividualDirtyRef.current) {
+      // Never wipe unsaved typing during realtime sync / polling!
+      if (g) setGradeLocked(g.isLocked);
+      return;
+    } else if (hydratedGradeSigRef.current === gradeSig || gradeSig === 'loading') {
+      return;
+    }
+
+    hydratedGradeSigRef.current = gradeSig;
     if (g) {
       setScoreStr(g.score !== null && g.score !== undefined ? String(g.score) : '');
       setIsNA(g.isNotApplicable);
@@ -298,7 +351,7 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
       setGradeVersion(1);
       setGradeLocked(false);
     }
-  }, [selectedStudent, selectedSubjectId, studentGradesMap]);
+  }, [selectedSemesterId, selectedStudentId, selectedSubjectId, loadedStudentGrades]);
 
   const currentSubject = subjects.find((s) => s.id === selectedSubjectId) || null;
   const parsedScore = scoreStr.trim() === '' ? null : Number(scoreStr);
@@ -323,7 +376,7 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
   // Handle score input change — strictly protect manual / auto_edited text!
   const handleIndividualScoreChange = (val: string) => {
     setScoreStr(val);
-    setSaveState('idle');
+    markIndividualDirty();
     const num = val.trim() === '' ? null : Number(val);
     if (num !== null && Number.isFinite(num) && num >= 0 && num <= 100 && currentSubject) {
       const nextAuto = generateCompetencyText(
@@ -360,7 +413,11 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
       semesterId: selectedSemester.id,
       score: isNA ? null : parsedScore,
       isNotApplicable: isNA,
-      competencyText: isNA ? '' : competencyText || liveAutoGen.text,
+      competencyText: isNA
+        ? ''
+        : competencyMethod === 'auto'
+        ? competencyText || liveAutoGen.text
+        : competencyText,
       competencyMethod,
       advice: isNA ? '' : advice,
       expectedVersion: gradeVersion,
@@ -398,11 +455,17 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
         method: 'POST',
         body: payload,
       });
-      setStudentGradesMap((prev) => {
-        const next = new Map(prev);
-        next.set(selectedSubjectId, saved);
-        return next;
+      const studentSemKey = `${selectedSemester.id}:${selectedStudent.id}`;
+      hydratedGradeSigRef.current = `${saved.id}:${saved.version}:${saved.score ?? ''}:${saved.isNotApplicable ? 1 : 0}:${saved.competencyMethod}:${saved.competencyText}:${saved.advice}:${saved.isLocked ? 1 : 0}`;
+      isIndividualDirtyRef.current = false;
+      setIsIndividualDirty(false);
+      setLoadedStudentGrades((prev) => {
+        const nextMap = new Map(prev.key === studentSemKey ? prev.map : []);
+        nextMap.set(selectedSubjectId, saved);
+        return { key: studentSemKey, map: nextMap };
       });
+      setCompetencyText(saved.competencyText || '');
+      setCompetencyMethod(saved.competencyMethod || competencyMethod);
       setGradeVersion(saved.version);
       setSaveState('saved');
       setSaveMessage('Berhasil disimpan dan tersinkronisasi.');
@@ -471,12 +534,17 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
   };
 
   // ================= BATCH MODE LOADING =================
-  const loadBatchRows = async () => {
+  const loadBatchRows = async (isBackgroundRefresh = false) => {
     if (!batchClassId || !batchSubjectId || !selectedSemester) {
+      batchContextKeyRef.current = '';
       setBatchRows([]);
       return;
     }
-    setBatchLoading(true);
+    const nextCtxKey = `${selectedSemester.id}:${batchClassId}:${batchSubjectId}`;
+    const isSameContext = batchContextKeyRef.current === nextCtxKey;
+    if (!isBackgroundRefresh || !isSameContext) {
+      setBatchLoading(true);
+    }
     try {
       const [clsStudents, existingGrades] = await Promise.all([
         apiRequest<StudentDTO[]>(`/students?status=active&classId=${batchClassId}`),
@@ -485,25 +553,35 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
         ),
       ]);
       const gMap = new Map(existingGrades.map((g) => [g.studentId, g]));
-      const rows: EditableRow[] = clsStudents.map((st) => {
-        const g = gMap.get(st.id);
-        return {
-          studentId: st.id,
-          studentName: st.fullName,
-          nis: getStudentNis(st),
-          scoreStr: g && g.score !== null && g.score !== undefined ? String(g.score) : '',
-          isNotApplicable: g?.isNotApplicable ?? false,
-          predicate: g?.predicate ?? '',
-          competencyText: g?.competencyText ?? '',
-          competencyMethod: g?.competencyMethod ?? 'auto',
-          advice: g?.advice ?? '',
-          isLocked: g?.isLocked ?? false,
-          version: g?.version ?? 1,
-          dirty: false,
-          saveStatus: 'idle',
-        };
+      batchContextKeyRef.current = nextCtxKey;
+      setBatchRows((prev) => {
+        const prevMap = isBackgroundRefresh && isSameContext
+          ? new Map(prev.map((r) => [r.studentId, r]))
+          : new Map<number, EditableRow>();
+        return clsStudents.map((st) => {
+          const existingLocal = prevMap.get(st.id);
+          const g = gMap.get(st.id);
+          // Preserve unsaved local edits during realtime sync / polling!
+          if (existingLocal && existingLocal.dirty) {
+            return { ...existingLocal, isLocked: g?.isLocked ?? existingLocal.isLocked };
+          }
+          return {
+            studentId: st.id,
+            studentName: st.fullName,
+            nis: getStudentNis(st),
+            scoreStr: g && g.score !== null && g.score !== undefined ? String(g.score) : '',
+            isNotApplicable: g?.isNotApplicable ?? false,
+            predicate: g?.predicate ?? '',
+            competencyText: g?.competencyText ?? '',
+            competencyMethod: g?.competencyMethod ?? 'auto',
+            advice: g?.advice ?? '',
+            isLocked: g?.isLocked ?? false,
+            version: g?.version ?? 1,
+            dirty: false,
+            saveStatus: 'idle',
+          };
+        });
       });
-      setBatchRows(rows);
     } catch (err) {
       console.error(err);
     } finally {
@@ -513,7 +591,9 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
 
   useEffect(() => {
     if (mode === 'batch') {
-      loadBatchRows();
+      const nextCtxKey = `${selectedSemester?.id ?? 0}:${batchClassId}:${batchSubjectId}`;
+      const isBg = batchContextKeyRef.current === nextCtxKey && realtimeTick > 0;
+      loadBatchRows(isBg);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, batchClassId, batchSubjectId, selectedSemester?.id, realtimeTick]);
@@ -890,7 +970,10 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
                       className="w-full h-12 px-3.5 rounded-xl border border-[#CBD5D0] text-sm font-medium bg-white focus:outline-none focus:border-[#0B4F35]"
                     >
                       {studentAllowedSubjects.map((s) => {
-                        const existing = studentGradesMap.get(s.id);
+                        const existing =
+                          loadedStudentGrades.key === `${selectedSemesterId}:${selectedStudentId}`
+                            ? loadedStudentGrades.map.get(s.id)
+                            : undefined;
                         const mark = existing
                           ? existing.isNotApplicable
                             ? ' [Tidak Berlaku]'
@@ -990,6 +1073,7 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
                             setCompetencyMethod('auto');
                             setCompetencyText(liveAutoGen.text);
                             setManualOverridePrompt(false);
+                            markIndividualDirty();
                           }}
                           className="h-9 px-3 rounded-lg border border-[#CBD5D0] text-xs font-medium text-[#111815] hover:bg-[#F6F8F7] flex items-center gap-1.5"
                         >
@@ -1000,8 +1084,9 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
                           type="button"
                           onClick={() => {
                             setCompetencyMethod('manual');
-                            setCompetencyText('');
                             setManualOverridePrompt(false);
+                            markIndividualDirty();
+                            competencyTextareaRef.current?.focus();
                           }}
                           className="h-9 px-3 rounded-lg border border-[#CBD5D0] text-xs font-medium text-[#111815] hover:bg-[#F6F8F7] flex items-center gap-1.5"
                         >
@@ -1014,6 +1099,8 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
                             setCompetencyMethod('auto_edited');
                             if (!competencyText) setCompetencyText(liveAutoGen.text);
                             setManualOverridePrompt(false);
+                            markIndividualDirty();
+                            competencyTextareaRef.current?.focus();
                           }}
                           className="h-9 px-3 rounded-lg border border-[#CBD5D0] text-xs font-medium text-[#111815] hover:bg-[#F6F8F7]"
                         >
@@ -1026,6 +1113,7 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
                               setCompetencyMethod('auto');
                               setCompetencyText(liveAutoGen.text);
                               setManualOverridePrompt(false);
+                              markIndividualDirty();
                             }}
                             className="h-9 px-3 rounded-lg border border-[#B88B22]/40 bg-[#FBF6E8] text-xs font-medium text-[#7D5B0B] flex items-center gap-1.5"
                           >
@@ -1056,6 +1144,7 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
                     )}
 
                     <textarea
+                      ref={competencyTextareaRef}
                       rows={3}
                       disabled={Boolean(gradingClosed) || (gradeLocked && !isAdmin)}
                       placeholder="Capaian kompetensi otomatis muncul saat nilai diisi, atau tulis manual di sini..."
@@ -1065,10 +1154,15 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
                         if (competencyMethod === 'auto') {
                           setCompetencyMethod('auto_edited');
                         }
-                        setSaveState('idle');
+                        markIndividualDirty();
                       }}
                       className="w-full p-3.5 rounded-xl border border-[#CBD5D0] text-sm leading-relaxed focus:outline-none focus:border-[#0B4F35] focus:ring-2 focus:ring-[#0B4F35]/15 disabled:bg-[#F6F8F7]"
                     />
+                    {isIndividualDirty && (
+                      <p className="text-[11px] font-medium text-[#7D5B0B]">
+                        Draf belum disimpan — tulisan Anda aman dan tidak akan terhapus otomatis. Klik Simpan Nilai bila sudah selesai.
+                      </p>
+                    )}
 
                     <div>
                       <label className="block text-xs font-semibold text-[#111815] mb-1.5">
@@ -1081,7 +1175,7 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
                         value={advice}
                         onChange={(e) => {
                           setAdvice(e.target.value);
-                          setSaveState('idle');
+                          markIndividualDirty();
                         }}
                         className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5D0] text-sm focus:outline-none focus:border-[#0B4F35] focus:ring-2 focus:ring-[#0B4F35]/15 disabled:bg-[#F6F8F7]"
                       />

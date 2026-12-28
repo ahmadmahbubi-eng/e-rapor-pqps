@@ -323,13 +323,29 @@ function addReportWorksheet(
   ws.getRow(rowIdx).height = 7;
   rowIdx++;
   ws.mergeCells(`A${rowIdx}:G${rowIdx}`);
-  const catText = report.gradeCategories
-    .map((c) => `${c.minScore}–${c.maxScore} = ${c.label}`)
-    .join('   |   ');
-  ws.getCell(`A${rowIdx}`).value = `Keterangan Nilai: ${catText}`;
-  ws.getCell(`A${rowIdx}`).font = { name: 'Georgia', size: 8.5 };
-  ws.getRow(rowIdx).height = 16;
+  ws.getCell(`A${rowIdx}`).value = 'Keterangan Nilai :';
+  ws.getCell(`A${rowIdx}`).font = { name: 'Georgia', size: 8.5, bold: true };
+  ws.getRow(rowIdx).height = 15;
   rowIdx++;
+  const sortedCats = [...report.gradeCategories].sort(
+    (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.minScore - b.minScore
+  );
+  const col1Cats = sortedCats.slice(0, 2);
+  const col2Cats = sortedCats.slice(2, 4);
+  for (let i = 0; i < Math.max(col1Cats.length, col2Cats.length); i++) {
+    ws.mergeCells(`A${rowIdx}:C${rowIdx}`);
+    ws.mergeCells(`D${rowIdx}:G${rowIdx}`);
+    if (col1Cats[i]) {
+      ws.getCell(`A${rowIdx}`).value = `${col1Cats[i].minScore} – ${col1Cats[i].maxScore} = ${col1Cats[i].label}`;
+      ws.getCell(`A${rowIdx}`).font = { name: 'Georgia', size: 8.5 };
+    }
+    if (col2Cats[i]) {
+      ws.getCell(`D${rowIdx}`).value = `${col2Cats[i].minScore} – ${col2Cats[i].maxScore} = ${col2Cats[i].label}`;
+      ws.getCell(`D${rowIdx}`).font = { name: 'Georgia', size: 8.5 };
+    }
+    ws.getRow(rowIdx).height = 14;
+    rowIdx++;
+  }
 
   // 10. TANDA TANGAN
   ws.getRow(rowIdx).height = 10;

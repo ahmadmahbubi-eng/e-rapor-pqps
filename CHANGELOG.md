@@ -1,5 +1,28 @@
 # Riwayat Perubahan (CHANGELOG) — E-RAPOR PQPS
 
+## v1.3.2 — Perbaikan Draf Manual Terhapus Otomatis, Keselarasan Mapel Tahsin & Keterangan Nilai Rapor
+
+### Perbaikan Capaian Kompetensi & Pesan Manual
+- Memperbaiki akar masalah teks **Capaian Kompetensi**, **Nasihat Guru Mapel**, baris **Input Nilai Massal**, serta **Nasehat & Motivasi (Catatan Wali Kelas)** yang terhapus sendiri saat sedang mengetik: sebelumnya polling/sinkronisasi realtime (`realtimeTick`) setiap 25 detik mereset state formulir ke nilai database kosong.
+- Kini `GradeInputView` dan `ReportsCenterView` melacak status draf (`dirty`) dan hanya memuat ulang data saat berpindah santri/mapel/kelas/semester atau setelah tombol **Simpan** ditekan.
+- Tombol **Tulis Manual** tidak lagi mengosongkan teks yang sedang diketik, dan indikator *"Draf belum disimpan"* ditampilkan dengan jelas.
+- Perlindungan serupa ditambahkan pada tab **Ranking Manual** dan **Kenaikan Kelas** di `ReportsCenterView`, serta pencegahan reset otomatis form di `SettingsView`.
+
+### Keselarasan Mata Pelajaran Kelas Tahsin (Ikhwan & Akhwat)
+- Memperbaiki `POST /api/classes` dan `ClassesSubjectsView` yang sebelumnya mengabaikan pilihan mapel saat menambah kelas baru (checkbox bahkan tersembunyi).
+- Menambahkan fitur **Salin Mapel dari Kelas...**, **Pilih Semua**, dan **Kosongkan** langsung di modal tambah/edit kelas agar Admin dapat menyamakan mapel Tahsin Ikhwan dengan Tahsin Akhwat (8 mapel) dalam beberapa klik.
+- Memperbarui pembuatan kelas otomatis pada impor Excel santri/penugasan agar kelas bernama **Tahsin** mewarisi pemetaan mapel kelas Tahsin Akhwat yang sudah ada (bukan otomatis memasukkan seluruh 16 mapel).
+- Menyediakan migrasi SQL idempoten `supabase/migrations/004_v1_3_2_tahsin_and_predikat.sql` untuk menyelaraskan database produksi Neon tanpa menghapus nilai historis.
+
+### Penyesuaian Keterangan Nilai & Bug Batas Predikat
+- Menyelaraskan **Keterangan Nilai** sesuai format resmi rapor pondok:
+  - `50 – 60 = Tidak Lulus` | `76 – 85 = Baik`
+  - `61 – 75 = Cukup` | `86 – 99 = Sangat Baik`
+- Menyeragamkan tata letak 2 kolom × 2 baris pada **Pratinjau Web F4**, **PDF F4**, **Word (.docx)**, **Excel (.xlsx)**, serta **Pratinjau Pengaturan Rapor**.
+- Memperbaiki bug batas pada `getGradeCategory()`: sebelumnya nilai di bawah `minScore` kategori terendah (mis. `0–49` saat batas bawah `50`) salah masuk ke predikat tertinggi (`Sangat Baik`). Kini nilai `< 50` selalu dipetakan ke **Tidak Lulus**, dan nilai `100` tetap dipetakan ke **Sangat Baik**.
+
+---
+
 ## v1.3.1 — Perbaikan Bug Produksi Vercel + Neon PostgreSQL, Batch Impor Cepat & Pengamanan Probe
 
 ### Perbaikan Bug Kritis Transaksi & Timeout Serverless

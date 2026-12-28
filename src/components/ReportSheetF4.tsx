@@ -46,8 +46,11 @@ export const ReportSheetF4: React.FC<ReportSheetF4Props> = ({ report }) => {
   };
   const studentNis = getStudentNis(report.student) || '-';
   const showAdvice = report.settings.showAdviceOnReport !== false;
-  const col1Cats = report.gradeCategories.slice(0, 2);
-  const col2Cats = report.gradeCategories.slice(2, 4);
+  const sortedCats = [...report.gradeCategories].sort(
+    (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.minScore - b.minScore
+  );
+  const col1Cats = sortedCats.slice(0, 2);
+  const col2Cats = sortedCats.slice(2, 4);
 
   return (
     <div

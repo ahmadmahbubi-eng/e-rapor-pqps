@@ -640,15 +640,68 @@ export async function buildReportWordBuffer(
     }
 
     // 7. KETERANGAN NILAI
-    const cats = report.gradeCategories;
-    const catLine = cats.map((c) => `${c.minScore}–${c.maxScore} = ${c.label}`).join('   |   ');
+    const cats = [...report.gradeCategories].sort(
+      (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.minScore - b.minScore
+    );
+    const col1Cats = cats.slice(0, 2);
+    const col2Cats = cats.slice(2, 4);
+    const catRows: Array<InstanceType<typeof TableRow>> = [];
+    for (let i = 0; i < Math.max(col1Cats.length, col2Cats.length); i++) {
+      catRows.push(
+        new TableRow({
+          children: [
+            new TableCell({
+              width: { size: 34, type: WidthType.PERCENTAGE },
+              borders: noBorder,
+              margins: { top: 10, bottom: 10, left: 40, right: 40 },
+              children: [
+                new Paragraph({
+                  children: [
+                    new TextRun({
+                      text: col1Cats[i]
+                        ? `${col1Cats[i].minScore} – ${col1Cats[i].maxScore} = ${col1Cats[i].label}`
+                        : '',
+                      size: 15,
+                      font: 'Georgia',
+                    }),
+                  ],
+                }),
+              ],
+            }),
+            new TableCell({
+              width: { size: 66, type: WidthType.PERCENTAGE },
+              borders: noBorder,
+              margins: { top: 10, bottom: 10, left: 40, right: 40 },
+              children: [
+                new Paragraph({
+                  children: [
+                    new TextRun({
+                      text: col2Cats[i]
+                        ? `${col2Cats[i].minScore} – ${col2Cats[i].maxScore} = ${col2Cats[i].label}`
+                        : '',
+                      size: 15,
+                      font: 'Georgia',
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          ],
+        })
+      );
+    }
     children.push(
       new Paragraph({
-        spacing: { before: 90, after: 60 },
+        spacing: { before: 90, after: 30 },
         children: [
-          new TextRun({ text: 'Keterangan Nilai: ', bold: true, size: 15, font: 'Georgia' }),
-          new TextRun({ text: catLine, size: 15, font: 'Georgia' }),
+          new TextRun({ text: 'Keterangan Nilai :', bold: true, size: 15, font: 'Georgia' }),
         ],
+      })
+    );
+    children.push(
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        rows: catRows,
       })
     );
 

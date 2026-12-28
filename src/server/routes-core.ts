@@ -48,6 +48,7 @@ import {
   writeAuditLog,
 } from './auth.ts';
 import { ensureCoreSetup, OFFICIAL_ADMIN_BOOTSTRAPPED_KEY, OFFICIAL_ADMIN_DEFAULTS } from './seed.ts';
+import { resolveDefaultSubjectIdsForNewClass } from './helpers.ts';
 import { broadcastEvent, getAllowedRealtimeConfigForSession } from './realtime.ts';
 import type {
   DashboardDataDTO,
@@ -2072,10 +2073,11 @@ coreRouter.post('/students/import', requireAuth, requireRole(['admin']), async (
           const g: 'L' | 'P' = nc.genderGroup === 'P' ? 'P' : 'L';
           classByKey.set(`${nc.name.trim().toLowerCase()}::${g}`, nc);
           createdClasses.push({ id: nc.id, name: nc.name, genderGroup: g });
-          for (const s of allSubjs) {
+          const defaultSubjs = await resolveDefaultSubjectIdsForNewClass(tx, nc.name, allSubjs);
+          for (const s of defaultSubjs) {
             csPayloads.push({
               classId: nc.id,
-              subjectId: s.id,
+              subjectId: s.subjectId,
               isRequired: true,
               displayOrder: s.displayOrder,
               isDemo: false,
@@ -3277,10 +3279,11 @@ coreRouter.post('/teachers/assignments/import', requireAuth, requireRole(['admin
           const g: 'L' | 'P' = nc.genderGroup === 'P' ? 'P' : 'L';
           classByKey.set(`${nc.name.trim().toLowerCase()}::${g}`, nc);
           createdClasses.push(`${nc.name} (${g === 'P' ? 'Perempuan' : 'Laki-laki'})`);
-          for (const s of allSubjs) {
+          const defaultSubjs = await resolveDefaultSubjectIdsForNewClass(tx, nc.name, allSubjs);
+          for (const s of defaultSubjs) {
             csPayloads.push({
               classId: nc.id,
-              subjectId: s.id,
+              subjectId: s.subjectId,
               isRequired: true,
               displayOrder: s.displayOrder,
               isDemo: false,
@@ -3412,16 +3415,37 @@ coreRouter.post('/classes', requireAuth, requireRole(['admin']), async (req: Aut
     )[0];
 
     const allSubjs = await db.select().from(subjects).where(eq(subjects.isActive, true));
-    for (const s of allSubjs) {
+    const orderMap = new Map(allSubjs.map((s) => [s.id, s.displayOrder]));
+    const requestedSubjectIds: number[] = Array.isArray(b.subjectIds)
+      ? Array.from(
+          new Set(
+            b.subjectIds
+              .map((sid: unknown) => Number(sid))
+              .filter((sid: number) => Number.isFinite(sid) && orderMap.has(sid))
+          )
+        )
+      : [];
+
+    const initialSubjs =
+      requestedSubjectIds.length > 0
+        ? requestedSubjectIds.map((sid) => ({
+            subjectId: sid,
+            displayOrder: orderMap.get(sid) || 1,
+          }))
+        : await resolveDefaultSubjectIdsForNewClass(db, name, allSubjs);
+
+    if (initialSubjs.length > 0) {
       await db
         .insert(classSubjects)
-        .values({
-          classId: created.id,
-          subjectId: s.id,
-          isRequired: true,
-          displayOrder: s.displayOrder,
-          isDemo: false,
-        })
+        .values(
+          initialSubjs.map((s) => ({
+            classId: created.id,
+            subjectId: s.subjectId,
+            isRequired: true,
+            displayOrder: s.displayOrder,
+            isDemo: false,
+          }))
+        )
         .onConflictDoNothing();
     }
 
@@ -3507,16 +3531,25 @@ coreRouter.put('/classes/:id', requireAuth, requireRole(['admin']), async (req: 
       await db.delete(classSubjects).where(eq(classSubjects.classId, id));
       const allSubjs = await db.select().from(subjects);
       const orderMap = new Map(allSubjs.map((s) => [s.id, s.displayOrder]));
-      for (const sid of b.subjectIds) {
+      const uniqueIds: number[] = Array.from(
+        new Set(
+          b.subjectIds
+            .map((sid: unknown) => Number(sid))
+            .filter((sid: number) => Number.isFinite(sid) && orderMap.has(sid))
+        )
+      );
+      if (uniqueIds.length > 0) {
         await db
           .insert(classSubjects)
-          .values({
-            classId: id,
-            subjectId: Number(sid),
-            isRequired: true,
-            displayOrder: orderMap.get(Number(sid)) || 1,
-            isDemo: false,
-          })
+          .values(
+            uniqueIds.map((sid) => ({
+              classId: id,
+              subjectId: sid,
+              isRequired: true,
+              displayOrder: orderMap.get(sid) || 1,
+              isDemo: false,
+            }))
+          )
           .onConflictDoNothing();
       }
     }

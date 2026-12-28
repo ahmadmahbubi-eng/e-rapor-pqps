@@ -118,9 +118,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setTimeout(() => setToast(null), 4000);
   };
 
+  const settingsSig = JSON.stringify(settings);
+  const catsSig = JSON.stringify(gradeCategories);
+  const tplsSig = JSON.stringify(competencyTemplates);
+
   useEffect(() => {
     setForm(settings);
-  }, [settings]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsSig]);
 
   useEffect(() => {
     setAccountName(session?.fullName || '');
@@ -129,7 +134,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     setCats(gradeCategories);
-  }, [gradeCategories]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catsSig]);
 
   useEffect(() => {
     const map: Record<number, string> = {};
@@ -146,7 +152,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       map[c.id] = specific?.templateText || globalTpl?.templateText || '';
     }
     setTplDrafts(map);
-  }, [competencyTemplates, gradeCategories, selectedTplSubjectId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tplsSig, catsSig, selectedTplSubjectId]);
 
   const loadLogs = async () => {
     try {

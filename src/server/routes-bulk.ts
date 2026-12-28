@@ -28,6 +28,7 @@ import {
   writeAuditLog,
 } from './auth.ts';
 import { createAndPersistBackupSnapshot } from './backupService.ts';
+import { resolveDefaultSubjectIdsForNewClass } from './helpers.ts';
 import { broadcastEvent } from './realtime.ts';
 
 export const bulkRouter = Router();
@@ -1035,10 +1036,11 @@ bulkRouter.post('/students/import/execute', requireAuth, requireRole(['admin']),
           const g: 'L' | 'P' = newCls.genderGroup === 'P' ? 'P' : 'L';
           classByKey.set(`${newCls.name.trim().toLowerCase()}::${g}`, newCls);
           createdClasses.push({ id: newCls.id, name: newCls.name, genderGroup: g });
-          for (const s of allSubjs) {
+          const defaultSubjs = await resolveDefaultSubjectIdsForNewClass(tx, newCls.name, allSubjs);
+          for (const s of defaultSubjs) {
             newClassSubjectRows.push({
               classId: newCls.id,
-              subjectId: s.id,
+              subjectId: s.subjectId,
               isRequired: true,
               displayOrder: s.displayOrder,
               isDemo: false,

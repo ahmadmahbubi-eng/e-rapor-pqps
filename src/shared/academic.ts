@@ -1,6 +1,6 @@
 import type { AppSettings, CompetencyTemplateDTO, FullReportCardDTO, GradeCategoryDTO } from './types.ts';
 
-export const APP_VERSION = '1.3.1';
+export const APP_VERSION = '1.3.2';
 
 export const DEFAULT_SUBJECTS_PQPS = [
   { code: 'BAR', name: 'Bahasa Arab', displayOrder: 1 },
@@ -22,14 +22,14 @@ export const DEFAULT_SUBJECTS_PQPS = [
 ] as const;
 
 export const DEFAULT_GRADE_CATEGORIES = [
-  { minScore: 0, maxScore: 60, label: 'Perlu Perbaikan', predicateCode: 'D', sortOrder: 1 },
+  { minScore: 50, maxScore: 60, label: 'Tidak Lulus', predicateCode: 'D', sortOrder: 1 },
   { minScore: 61, maxScore: 75, label: 'Cukup', predicateCode: 'C', sortOrder: 2 },
   { minScore: 76, maxScore: 85, label: 'Baik', predicateCode: 'B', sortOrder: 3 },
-  { minScore: 86, maxScore: 100, label: 'Sangat Baik', predicateCode: 'A', sortOrder: 4 },
+  { minScore: 86, maxScore: 99, label: 'Sangat Baik', predicateCode: 'A', sortOrder: 4 },
 ] as const;
 
 export const DEFAULT_COMPETENCY_BY_PREDICATE: Record<string, string> = {
-  D: 'Alhamdulillah, kemampuan {mapel} Ananda semester ini masih perlu diperbaiki dan ditingkatkan.',
+  D: 'Alhamdulillah, kemampuan {mapel} Ananda semester ini belum tuntas dan perlu pembinaan serta perbaikan lebih lanjut.',
   C: 'Alhamdulillah, kemampuan {mapel} Ananda semester ini sudah cukup baik.',
   B: 'Alhamdulillah, kemampuan {mapel} Ananda semester ini sudah baik.',
   A: 'MasyaAllah, kemampuan {mapel} Ananda semester ini sangat baik. Pertahankan dan terus tingkatkan.',
@@ -170,12 +170,16 @@ export function getGradeCategory(
   if (score === null || score === undefined || Number.isNaN(score)) return null;
   const clamped = Math.max(0, Math.min(100, Math.round(score)));
   const sorted = [...categories].sort((a, b) => a.minScore - b.minScore);
+  if (sorted.length === 0) return null;
   for (const cat of sorted) {
     if (clamped >= cat.minScore && clamped <= cat.maxScore) {
       return cat;
     }
   }
-  return sorted[sorted.length - 1] ?? null;
+  if (clamped < sorted[0].minScore) {
+    return sorted[0];
+  }
+  return sorted[sorted.length - 1];
 }
 
 export function generateCompetencyText(

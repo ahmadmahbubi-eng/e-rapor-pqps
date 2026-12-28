@@ -304,6 +304,30 @@ export const SettingsReportPreview: React.FC<SettingsReportPreviewProps> = ({
           </div>
         )}
 
+        {/* Keterangan Nilai */}
+        <div className="mt-2 text-[9.5px]">
+          <p className="font-bold mb-0.5">Keterangan Nilai :</p>
+          <div className="grid grid-cols-2 max-w-[260px] gap-y-0.5 pl-0.5 font-mono-num">
+            {(() => {
+              const sorted = [...gradeCategories].sort(
+                (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.minScore - b.minScore
+              );
+              const c1 = sorted.slice(0, 2);
+              const c2 = sorted.slice(2, 4);
+              return c1.map((cat, idx) => (
+                <React.Fragment key={cat.id || idx}>
+                  <span>
+                    {cat.minScore} – {cat.maxScore} = {cat.label}
+                  </span>
+                  <span>
+                    {c2[idx] ? `${c2[idx].minScore} – ${c2[idx].maxScore} = ${c2[idx].label}` : ''}
+                  </span>
+                </React.Fragment>
+              ));
+            })()}
+          </div>
+        </div>
+
         {/* Signatories Preview */}
         <div className="mt-3 grid grid-cols-3 text-center text-[10px] pt-1">
           <div>

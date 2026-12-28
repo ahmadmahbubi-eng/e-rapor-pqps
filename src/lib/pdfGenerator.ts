@@ -479,7 +479,9 @@ function drawSingleReportPage(
   y += 3.6;
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.3);
-  const cats = report.gradeCategories;
+  const cats = [...report.gradeCategories].sort(
+    (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.minScore - b.minScore
+  );
   const col1 = cats.slice(0, 2);
   const col2 = cats.slice(2, 4);
   for (let i = 0; i < Math.max(col1.length, col2.length); i++) {

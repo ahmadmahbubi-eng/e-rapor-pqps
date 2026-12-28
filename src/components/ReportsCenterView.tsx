@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
 import {
   exportPromotionsToExcel,
@@ -128,6 +128,11 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
   const [rankings, setRankings] = useState<RankingDTO[]>([]);
   const [promotions, setPromotions] = useState<PromotionDTO[]>([]);
   const [notesDraft, setNotesDraft] = useState<Record<number, string>>({});
+  const [dirtyNoteIds, setDirtyNoteIds] = useState<Set<number>>(new Set());
+  const dirtyNoteIdsRef = useRef<Set<number>>(new Set());
+  const dirtyRankingIdsRef = useRef<Set<number>>(new Set());
+  const dirtyPromotionIdsRef = useRef<Set<number>>(new Set());
+  const lastContextKeyRef = useRef<string>('');
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -238,14 +243,30 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
 
   const currentClass = scopedClasses.find((c) => c.id === selectedClassId) || null;
 
-  const loadTabData = async () => {
+  const loadTabData = async (isBackgroundRefresh = false) => {
     if (!effectiveSemester || !selectedClassId) {
+      lastContextKeyRef.current = '';
+      dirtyNoteIdsRef.current.clear();
+      dirtyRankingIdsRef.current.clear();
+      dirtyPromotionIdsRef.current.clear();
+      setDirtyNoteIds(new Set());
       setReports([]);
       setRankings([]);
       setPromotions([]);
       return;
     }
-    setLoading(true);
+    const ctxKey = `${effectiveSemester.id}:${selectedClassId}`;
+    const isSameContext = lastContextKeyRef.current === ctxKey;
+    if (!isSameContext) {
+      lastContextKeyRef.current = ctxKey;
+      dirtyNoteIdsRef.current.clear();
+      dirtyRankingIdsRef.current.clear();
+      dirtyPromotionIdsRef.current.clear();
+      setDirtyNoteIds(new Set());
+    }
+    if (!isBackgroundRefresh || !isSameContext) {
+      setLoading(true);
+    }
     setLoadError(null);
     try {
       const qs = new URLSearchParams({
@@ -257,24 +278,51 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
       const repList = await apiRequest<ReportCardSummaryDTO[]>(`/reports?${qs.toString()}`);
       setReports(repList);
 
-      const nextNotes: Record<number, string> = {};
-      for (const r of repList) {
-        nextNotes[r.studentId] = r.homeroomNote || '';
-      }
-      setNotesDraft(nextNotes);
+      // Preserve unsaved Nasehat & Motivasi notes during realtime sync / polling!
+      setNotesDraft((prev) => {
+        const nextNotes: Record<number, string> = {};
+        for (const r of repList) {
+          if (isSameContext && dirtyNoteIdsRef.current.has(r.studentId) && prev[r.studentId] !== undefined) {
+            nextNotes[r.studentId] = prev[r.studentId];
+          } else {
+            nextNotes[r.studentId] = r.homeroomNote || '';
+          }
+        }
+        return nextNotes;
+      });
 
       if (canManage && selectedClassId) {
         if (tab === 'ranking') {
           const rkList = await apiRequest<RankingDTO[]>(
             `/rankings?classId=${selectedClassId}&semesterId=${effectiveSemester.id}`
           );
-          setRankings(rkList);
+          setRankings((prev) => {
+            if (!isBackgroundRefresh || !isSameContext || dirtyRankingIdsRef.current.size === 0) {
+              return rkList;
+            }
+            const prevMap = new Map(prev.map((x) => [x.studentId, x]));
+            return rkList.map((srv) =>
+              dirtyRankingIdsRef.current.has(srv.studentId) && prevMap.has(srv.studentId)
+                ? prevMap.get(srv.studentId)!
+                : srv
+            );
+          });
         }
         if (tab === 'promotion' && effectiveSemester.number === 2) {
           const prList = await apiRequest<PromotionDTO[]>(
             `/promotions?classId=${selectedClassId}&semesterId=${effectiveSemester.id}`
           );
-          setPromotions(prList);
+          setPromotions((prev) => {
+            if (!isBackgroundRefresh || !isSameContext || dirtyPromotionIdsRef.current.size === 0) {
+              return prList;
+            }
+            const prevMap = new Map(prev.map((x) => [x.studentId, x]));
+            return prList.map((srv) =>
+              dirtyPromotionIdsRef.current.has(srv.studentId) && prevMap.has(srv.studentId)
+                ? prevMap.get(srv.studentId)!
+                : srv
+            );
+          });
         }
       }
     } catch (err) {
@@ -287,7 +335,9 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
   };
 
   useEffect(() => {
-    loadTabData();
+    const ctxKey = `${effectiveSemester?.id ?? 0}:${selectedClassId}`;
+    const isBg = lastContextKeyRef.current === ctxKey && realtimeTick > 0;
+    loadTabData(isBg);
   }, [effectiveSemester?.id, selectedClassId, tab, statusFilter, realtimeTick]);
 
   // --- PREVIEW, PDF, WORD (.docx), EXCEL (.xlsx) & PRINT ---
@@ -466,6 +516,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
   };
 
   const updateRankingRow = (studentId: number, patch: Partial<RankingDTO>) => {
+    dirtyRankingIdsRef.current.add(studentId);
     setRankings((prev) =>
       prev.map((r) => (r.studentId === studentId ? { ...r, ...patch } : r))
     );
@@ -491,6 +542,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
         },
       });
       showToast('success', 'Perubahan ranking kelas berhasil disimpan dan dicatat di riwayat.');
+      dirtyRankingIdsRef.current.clear();
       await loadTabData();
       onDataMutated();
     } catch (err) {
@@ -530,6 +582,8 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
           noteText: notesDraft[studentId] || '',
         },
       });
+      dirtyNoteIdsRef.current.delete(studentId);
+      setDirtyNoteIds(new Set(dirtyNoteIdsRef.current));
       showToast('success', 'Catatan wali kelas berhasil disimpan.');
     } catch (err) {
       showToast('error', err instanceof ApiError ? err.message : 'Gagal menyimpan catatan.');
@@ -538,6 +592,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
 
   // --- PROMOTIONS ---
   const updatePromotionRow = (studentId: number, patch: Partial<PromotionDTO>) => {
+    dirtyPromotionIdsRef.current.add(studentId);
     setPromotions((prev) =>
       prev.map((p) => (p.studentId === studentId ? { ...p, ...patch } : p))
     );
@@ -548,6 +603,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
     setPromotions((prev) =>
       prev.map((p) => {
         if (targetIds && !targetIds.has(p.studentId)) return p;
+        dirtyPromotionIdsRef.current.add(p.studentId);
         return {
           ...p,
           status: bulkPromoStatus,
@@ -583,6 +639,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
           ? 'Keputusan kenaikan kelas berhasil disahkan oleh Admin.'
           : 'Keputusan kenaikan kelas berhasil disimpan.'
       );
+      dirtyPromotionIdsRef.current.clear();
       await loadTabData();
       onDataMutated();
     } catch (err) {
@@ -1278,9 +1335,11 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
                         <button
                           key={idx}
                           type="button"
-                          onClick={() =>
-                            setNotesDraft((prev) => ({ ...prev, [r.studentId]: tpl }))
-                          }
+                          onClick={() => {
+                            dirtyNoteIdsRef.current.add(r.studentId);
+                            setDirtyNoteIds(new Set(dirtyNoteIdsRef.current));
+                            setNotesDraft((prev) => ({ ...prev, [r.studentId]: tpl }));
+                          }}
                           className="text-[11px] px-2.5 py-1 rounded-lg border border-[#CBD5D0] bg-white text-[#55665F] hover:border-[#0B4F35] hover:text-[#0B4F35]"
                         >
                           Pakai Template {idx + 1}
@@ -1293,14 +1352,22 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
                     rows={3}
                     disabled={r.isLocked && !isAdmin}
                     value={text}
-                    onChange={(e) =>
-                      setNotesDraft((prev) => ({ ...prev, [r.studentId]: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      dirtyNoteIdsRef.current.add(r.studentId);
+                      setDirtyNoteIds(new Set(dirtyNoteIdsRef.current));
+                      setNotesDraft((prev) => ({ ...prev, [r.studentId]: val }));
+                    }}
                     placeholder="Tulis nasehat, motivasi muroja'ah, dan pesan akhlak untuk santri..."
                     className="w-full p-3 rounded-xl border border-[#CBD5D0] bg-white text-sm disabled:bg-[#F2F5F3]"
                   />
 
-                  <div className="flex justify-end">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[#7D5B0B]">
+                      {dirtyNoteIds.has(r.studentId)
+                        ? 'Draf belum disimpan — aman dari reset otomatis.'
+                        : ''}
+                    </span>
                     <button
                       type="button"
                       disabled={r.isLocked && !isAdmin}

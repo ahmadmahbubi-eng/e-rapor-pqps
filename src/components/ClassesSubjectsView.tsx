@@ -162,6 +162,7 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
             homeroomTeacherId: classForm.homeroomTeacherId
               ? Number(classForm.homeroomTeacherId)
               : null,
+            subjectIds: classForm.subjectIds,
           },
         });
         showToast('success', 'Kelas baru berhasil ditambahkan.');
@@ -808,41 +809,98 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
                 </div>
               </div>
 
-              {editingClass && (
-                <div>
-                  <label className="block text-xs font-semibold text-[#111815] mb-2">
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <label className="text-xs font-semibold text-[#111815]">
                     Mata Pelajaran pada Kelas Ini ({classForm.subjectIds.length} mapel)
                   </label>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto border border-[#E2E8E5] rounded-xl p-3">
-                    {sortedSubjects.map((s) => {
-                      const checked = classForm.subjectIds.includes(s.id);
-                      return (
-                        <label
-                          key={s.id}
-                          className="flex items-center gap-2 text-xs text-[#111815] cursor-pointer py-1"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => {
-                              setClassForm((prev) => ({
-                                ...prev,
-                                subjectIds: checked
-                                  ? prev.subjectIds.filter((id) => id !== s.id)
-                                  : [...prev.subjectIds, s.id],
-                              }));
-                            }}
-                            className="w-4 h-4 accent-[#0B4F35]"
-                          />
-                          <span>
-                            {s.displayOrder}. {s.name}
-                          </span>
-                        </label>
-                      );
-                    })}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {classes.filter((c) => !editingClass || c.id !== editingClass.id).length > 0 && (
+                      <select
+                        defaultValue=""
+                        onChange={(e) => {
+                          const srcId = Number(e.target.value);
+                          if (!srcId) return;
+                          const srcClass = classes.find((c) => c.id === srcId);
+                          if (srcClass?.subjectIds && srcClass.subjectIds.length > 0) {
+                            setClassForm((prev) => ({
+                              ...prev,
+                              subjectIds: [...srcClass.subjectIds!],
+                            }));
+                            showToast(
+                              'success',
+                              `Daftar mapel disalin dari ${srcClass.name} (${srcClass.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'}) — ${srcClass.subjectIds.length} mapel. Klik Simpan Kelas.`
+                            );
+                          }
+                          e.target.value = '';
+                        }}
+                        className="h-8 px-2.5 rounded-lg border border-[#CBD5D0] bg-white text-[11px] font-medium text-[#111815]"
+                      >
+                        <option value="">Salin Mapel dari Kelas...</option>
+                        {classes
+                          .filter((c) => !editingClass || c.id !== editingClass.id)
+                          .map((c) => (
+                            <option key={c.id} value={String(c.id)}>
+                              {c.name} ({c.genderGroup === 'P' ? 'Perempuan' : 'Laki-laki'} · {c.subjectIds?.length || 0} mapel)
+                            </option>
+                          ))}
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setClassForm((prev) => ({
+                          ...prev,
+                          subjectIds: sortedSubjects.filter((s) => s.isActive).map((s) => s.id),
+                        }))
+                      }
+                      className="text-[11px] font-semibold text-[#0B4F35] hover:underline"
+                    >
+                      Pilih Semua
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setClassForm((prev) => ({ ...prev, subjectIds: [] }))}
+                      className="text-[11px] font-semibold text-[#55665F] hover:underline"
+                    >
+                      Kosongkan
+                    </button>
                   </div>
                 </div>
-              )}
+                {classForm.subjectIds.length === 0 && (
+                  <p className="text-[11px] text-amber-700 mb-2">
+                    Pilih minimal 1 mata pelajaran agar daftar mapel pada rapor kelas ini sesuai.
+                  </p>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto border border-[#E2E8E5] rounded-xl p-3">
+                  {sortedSubjects.map((s) => {
+                    const checked = classForm.subjectIds.includes(s.id);
+                    return (
+                      <label
+                        key={s.id}
+                        className="flex items-center gap-2 text-xs text-[#111815] cursor-pointer py-1"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            setClassForm((prev) => ({
+                              ...prev,
+                              subjectIds: checked
+                                ? prev.subjectIds.filter((id) => id !== s.id)
+                                : [...prev.subjectIds, s.id],
+                            }));
+                          }}
+                          className="w-4 h-4 accent-[#0B4F35]"
+                        />
+                        <span>
+                          {s.displayOrder}. {s.name}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
 
               <div className="pt-3 border-t border-[#EEF2F0] flex justify-end gap-2">
                 <button

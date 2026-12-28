@@ -71,6 +71,7 @@ export async function getClassStudentsForYear(classId: number, academicYearId: n
       student: students,
       enrollmentId: studentEnrollments.id,
       pesantrenClass: studentEnrollments.pesantrenClass,
+      generalClass: studentEnrollments.generalClass,
     })
     .from(studentEnrollments)
     .innerJoin(students, eq(studentEnrollments.studentId, students.id))
@@ -95,6 +96,7 @@ export async function getClassStudentsForYear(classId: number, academicYearId: n
     student: s,
     enrollmentId: null as number | null,
     pesantrenClass: s.pesantrenClass || 'IV (Empat)',
+    generalClass: s.generalClass || '',
   }));
 }
 
@@ -104,19 +106,51 @@ export async function recalculateClassAutoRankings(
   actorProfileId?: number | null,
   markReverifyIfLocked = false
 ) {
-  const semRow = (await db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1))[0];
+  const [semRow, classSubjs, appSettings] = await Promise.all([
+    db
+      .select()
+      .from(semesters)
+      .where(eq(semesters.id, semesterId))
+      .limit(1)
+      .then((r) => r[0]),
+    getClassSubjectsOrdered(classId),
+    getAppSettings(),
+  ]);
   if (!semRow) return;
 
-  const classSubjs = await getClassSubjectsOrdered(classId);
   const requiredSubjectIds = classSubjs.filter((s) => s.isRequired).map((s) => s.subjectId);
   const classStudents = await getClassStudentsForYear(classId, semRow.academicYearId);
   const studentIds = classStudents.map((s) => s.student.id);
   if (studentIds.length === 0) return;
 
-  const allGrades = await db
-    .select()
-    .from(grades)
-    .where(and(eq(grades.semesterId, semesterId), inArray(grades.studentId, studentIds)));
+  const [allGrades, prevSemRow, existingRankings, existingRCs] = await Promise.all([
+    // Narrow select: omit huge competencyText & advice columns
+    db
+      .select({
+        studentId: grades.studentId,
+        subjectId: grades.subjectId,
+        score: grades.score,
+        isNotApplicable: grades.isNotApplicable,
+      })
+      .from(grades)
+      .where(and(eq(grades.semesterId, semesterId), inArray(grades.studentId, studentIds))),
+    semRow.number === 2
+      ? db
+          .select({ id: semesters.id })
+          .from(semesters)
+          .where(and(eq(semesters.academicYearId, semRow.academicYearId), eq(semesters.number, 1)))
+          .limit(1)
+          .then((r) => r[0] ?? null)
+      : Promise.resolve(null),
+    db
+      .select()
+      .from(rankings)
+      .where(and(eq(rankings.classId, classId), eq(rankings.semesterId, semesterId))),
+    db
+      .select()
+      .from(reportCards)
+      .where(and(eq(reportCards.semesterId, semesterId), inArray(reportCards.studentId, studentIds))),
+  ]);
 
   const gradesByStudent = new Map<number, typeof allGrades>();
   for (const g of allGrades) {
@@ -126,30 +160,24 @@ export async function recalculateClassAutoRankings(
   }
 
   // Previous semester (Semester 1 of same year) for Semester 2 progression
-  let prevRankByStudent = new Map<number, { rank: number | null; total: number }>();
-  if (semRow.number === 2) {
-    const prevSem = (
-      await db
-        .select()
-        .from(semesters)
-        .where(and(eq(semesters.academicYearId, semRow.academicYearId), eq(semesters.number, 1)))
-        .limit(1)
-    )[0];
-    if (prevSem) {
-      const prevRanks = await db
-        .select()
-        .from(rankings)
-        .where(and(eq(rankings.semesterId, prevSem.id), inArray(rankings.studentId, studentIds)));
-      for (const pr of prevRanks) {
-        prevRankByStudent.set(pr.studentId, {
-          rank: pr.officialRank ?? pr.autoRank,
-          total: pr.totalParticipants,
-        });
-      }
+  const prevRankByStudent = new Map<number, { rank: number | null; total: number }>();
+  if (prevSemRow) {
+    const prevRanks = await db
+      .select({
+        studentId: rankings.studentId,
+        officialRank: rankings.officialRank,
+        autoRank: rankings.autoRank,
+        totalParticipants: rankings.totalParticipants,
+      })
+      .from(rankings)
+      .where(and(eq(rankings.semesterId, prevSemRow.id), inArray(rankings.studentId, studentIds)));
+    for (const pr of prevRanks) {
+      prevRankByStudent.set(pr.studentId, {
+        rank: pr.officialRank ?? pr.autoRank,
+        total: pr.totalParticipants,
+      });
     }
   }
-
-  const appSettings = await getAppSettings();
 
   const candidates = classStudents.map(({ student }) => {
     const stGrades = gradesByStudent.get(student.id) || [];
@@ -187,17 +215,7 @@ export async function recalculateClassAutoRankings(
   });
 
   const computedMap = computeCompetitionRankings(candidates);
-
-  const existingRankings = await db
-    .select()
-    .from(rankings)
-    .where(and(eq(rankings.classId, classId), eq(rankings.semesterId, semesterId)));
   const existingRankMap = new Map(existingRankings.map((r) => [r.studentId, r]));
-
-  const existingRCs = await db
-    .select()
-    .from(reportCards)
-    .where(and(eq(reportCards.semesterId, semesterId), inArray(reportCards.studentId, studentIds)));
   const existingRCMap = new Map(existingRCs.map((rc) => [rc.studentId, rc]));
 
   const now = new Date();
@@ -354,75 +372,113 @@ export async function buildFullReportCard(
     }
   }
 
-  const studentRow = (
-    await db.select().from(students).where(eq(students.id, studentId)).limit(1)
-  )[0];
-  if (!studentRow) return null;
+  const [studentRow, semRow, appSettings, cats, stGrades, noteRow] = await Promise.all([
+    db.select().from(students).where(eq(students.id, studentId)).limit(1).then((r) => r[0]),
+    db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1).then((r) => r[0]),
+    getAppSettings(),
+    db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
+    db.select().from(grades).where(and(eq(grades.studentId, studentId), eq(grades.semesterId, semesterId))),
+    db
+      .select()
+      .from(homeroomNotes)
+      .where(and(eq(homeroomNotes.studentId, studentId), eq(homeroomNotes.semesterId, semesterId)))
+      .limit(1)
+      .then((r) => r[0] ?? null),
+  ]);
+  if (!studentRow || !semRow) return null;
 
-  const semRow = (await db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1))[0];
-  if (!semRow) return null;
-
-  const yearRow = (
-    await db
+  const [yearRow, enrollment, promoRow] = await Promise.all([
+    db
       .select()
       .from(academicYears)
       .where(eq(academicYears.id, semRow.academicYearId))
       .limit(1)
-  )[0];
-  if (!yearRow) return null;
-
-  const enrollment = (
-    await db
+      .then((r) => r[0]),
+    db
       .select()
       .from(studentEnrollments)
       .where(
         and(
           eq(studentEnrollments.studentId, studentId),
-          eq(studentEnrollments.academicYearId, yearRow.id)
+          eq(studentEnrollments.academicYearId, semRow.academicYearId)
         )
       )
       .limit(1)
-  )[0];
+      .then((r) => r[0] ?? null),
+    semRow.number === 2
+      ? db
+          .select()
+          .from(promotionDecisions)
+          .where(
+            and(
+              eq(promotionDecisions.studentId, studentId),
+              eq(promotionDecisions.semesterId, semesterId)
+            )
+          )
+          .limit(1)
+          .then((r) => r[0] ?? null)
+      : Promise.resolve(null),
+  ]);
+  if (!yearRow) return null;
 
   const classId = enrollment?.classId ?? studentRow.currentClassId;
-  const classRow = classId
-    ? (await db.select().from(classes).where(eq(classes.id, classId)).limit(1))[0]
-    : null;
-
-  // Homeroom teacher name
-  let homeroomTeacherName = 'Wali Kelas';
-  if (classRow) {
-    const hrRow = (
-      await db
-        .select({
-          fullName: teachers.fullName,
-          title: teachers.title,
-        })
-        .from(homeroomAssignments)
-        .innerJoin(teachers, eq(homeroomAssignments.teacherId, teachers.id))
-        .where(
-          and(
-            eq(homeroomAssignments.classId, classRow.id),
-            eq(homeroomAssignments.academicYearId, yearRow.id)
+  const [classRow, hrRow, classSubjs, rankRow] = await Promise.all([
+    classId
+      ? db.select().from(classes).where(eq(classes.id, classId)).limit(1).then((r) => r[0] ?? null)
+      : Promise.resolve(null),
+    classId
+      ? db
+          .select({
+            fullName: teachers.fullName,
+            title: teachers.title,
+          })
+          .from(homeroomAssignments)
+          .innerJoin(teachers, eq(homeroomAssignments.teacherId, teachers.id))
+          .where(
+            and(
+              eq(homeroomAssignments.classId, classId),
+              eq(homeroomAssignments.academicYearId, yearRow.id)
+            )
           )
-        )
-        .limit(1)
-    )[0];
-    if (hrRow) {
-      homeroomTeacherName = `${hrRow.fullName}${hrRow.title ? ', ' + hrRow.title : ''}`;
-    }
-  }
+          .limit(1)
+          .then((r) => r[0] ?? null)
+      : Promise.resolve(null),
+    classId
+      ? getClassSubjectsOrdered(classId)
+      : db
+          .select()
+          .from(subjects)
+          .where(eq(subjects.isActive, true))
+          .orderBy(asc(subjects.displayOrder))
+          .then((rows) =>
+            rows.map((s) => ({
+              subjectId: s.id,
+              code: s.code,
+              name: s.name,
+              displayOrder: s.displayOrder,
+              isRequired: true,
+            }))
+          ),
+    classId
+      ? db
+          .select()
+          .from(rankings)
+          .where(
+            and(
+              eq(rankings.studentId, studentId),
+              eq(rankings.classId, classId),
+              eq(rankings.semesterId, semesterId)
+            )
+          )
+          .limit(1)
+          .then((r) => r[0] ?? null)
+      : Promise.resolve(null),
+  ]);
 
-  const classSubjs = classRow
-    ? await getClassSubjectsOrdered(classRow.id)
-    : (await db.select().from(subjects).where(eq(subjects.isActive, true)).orderBy(asc(subjects.displayOrder))).map(
-        (s) => ({ subjectId: s.id, code: s.code, name: s.name, displayOrder: s.displayOrder, isRequired: true })
-      );
+  const homeroomTeacherName = hrRow
+    ? `${hrRow.fullName}${hrRow.title ? ', ' + hrRow.title : ''}`
+    : 'Wali Kelas';
 
-  const stGrades = await db
-    .select()
-    .from(grades)
-    .where(and(eq(grades.studentId, studentId), eq(grades.semesterId, semesterId)));
   const gradeBySubj = new Map(stGrades.map((g) => [g.subjectId, g]));
 
   const subjectRows = classSubjs.map((cs, index) => {
@@ -439,58 +495,12 @@ export async function buildFullReportCard(
     };
   });
 
-  const appSettings = await getAppSettings();
   const { rawAverage } = calculateValidAverage(subjectRows, {
     method: appSettings.averageMethod,
     subjectWeights: appSettings.subjectWeights,
   });
 
-  const rankRow = classRow
-    ? (
-        await db
-          .select()
-          .from(rankings)
-          .where(
-            and(
-              eq(rankings.studentId, studentId),
-              eq(rankings.classId, classRow.id),
-              eq(rankings.semesterId, semesterId)
-            )
-          )
-          .limit(1)
-      )[0]
-    : null;
-
-  const noteRow = (
-    await db
-      .select()
-      .from(homeroomNotes)
-      .where(and(eq(homeroomNotes.studentId, studentId), eq(homeroomNotes.semesterId, semesterId)))
-      .limit(1)
-  )[0];
-
-  const promoRow =
-    semRow.number === 2
-      ? (
-          await db
-            .select()
-            .from(promotionDecisions)
-            .where(
-              and(
-                eq(promotionDecisions.studentId, studentId),
-                eq(promotionDecisions.semesterId, semesterId)
-              )
-            )
-            .limit(1)
-        )[0]
-      : null;
-
   const rcRow = lockedRc;
-
-  const cats: GradeCategoryDTO[] = await db
-    .select()
-    .from(gradeCategories)
-    .orderBy(asc(gradeCategories.sortOrder));
 
   return {
     student: {
@@ -505,6 +515,7 @@ export async function buildFullReportCard(
       currentClassId: classRow?.id ?? studentRow.currentClassId,
       currentClassName: classRow?.name ?? null,
       pesantrenClass: enrollment?.pesantrenClass || studentRow.pesantrenClass || classRow?.pesantrenLevel || 'IV (Empat)',
+      generalClass: enrollment?.generalClass || studentRow.generalClass || '',
       parentName: studentRow.parentName || '',
       parentWhatsapp: studentRow.parentWhatsapp || '',
       address: studentRow.address || '',
@@ -765,6 +776,7 @@ export async function buildBulkFullReportCards(
         currentClassName: classRow?.name ?? null,
         pesantrenClass:
           enrollment?.pesantrenClass || studentRow.pesantrenClass || classRow?.pesantrenLevel || 'IV (Empat)',
+        generalClass: enrollment?.generalClass || studentRow.generalClass || '',
         parentName: studentRow.parentName || '',
         parentWhatsapp: studentRow.parentWhatsapp || '',
         address: studentRow.address || '',

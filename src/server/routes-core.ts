@@ -160,13 +160,14 @@ function normalizeYesNo(raw: unknown): boolean {
 coreRouter.get('/public/bootstrap', async (_req, res) => {
   try {
     await ensureCoreSetup();
-    await ensureSuperAdminMigration();
-    const appSettings = await getAppSettings();
-    const adminRows = await db
-      .select()
-      .from(userRoles)
-      .where(inArray(userRoles.role, ['super_admin', 'admin']))
-      .limit(1);
+    const [appSettings, adminRows] = await Promise.all([
+      getAppSettings(),
+      db
+        .select({ profileId: userRoles.profileId })
+        .from(userRoles)
+        .where(inArray(userRoles.role, ['super_admin', 'admin']))
+        .limit(1),
+    ]);
 
     res.json({
       connected: true,
@@ -334,7 +335,7 @@ coreRouter.post('/auth/login', async (req, res) => {
       return res.status(403).json({ error: 'Akun Anda dinonaktifkan. Hubungi Admin pondok.' });
     }
 
-    const session = await buildUserSession(match.id);
+    const session = await buildUserSession(match.id, { bypassCache: true });
     if (!session) {
       return res.status(403).json({ error: 'Gagal memuat hak akses akun.' });
     }
@@ -547,7 +548,7 @@ coreRouter.post('/auth/teacher/setup-pin', async (req, res) => {
     await revokeAllProfileSessions(resultProfileId);
     clearFailedLogin(rateKey);
 
-    const session = await buildUserSession(resultProfileId);
+    const session = await buildUserSession(resultProfileId, { bypassCache: true });
     if (!session) {
       return res.status(403).json({ error: 'Gagal memuat sesi guru setelah membuat PIN.' });
     }
@@ -706,7 +707,7 @@ coreRouter.post('/auth/teacher/activate', async (req, res) => {
 
     await revokeAllProfileSessions(profileId);
     clearFailedLogin(rateKey);
-    const session = await buildUserSession(profileId);
+    const session = await buildUserSession(profileId, { bypassCache: true });
     if (!session) {
       return res.status(403).json({ error: 'Gagal mengaktifkan akun guru.' });
     }
@@ -790,7 +791,7 @@ coreRouter.post('/auth/teacher/login', async (req, res) => {
       .set({ lastLoginAt: new Date(), updatedAt: new Date() })
       .where(eq(profiles.id, prof.id));
 
-    const session = await buildUserSession(prof.id);
+    const session = await buildUserSession(prof.id, { bypassCache: true });
     if (!session) {
       return res.status(403).json({ error: 'Gagal memuat sesi guru.' });
     }
@@ -865,7 +866,7 @@ coreRouter.post('/auth/teacher/change-pin', requireAuth, async (req: AuthRequest
       maxAgeSeconds: srvSess.maxAgeSeconds,
     });
 
-    const refreshed = await buildUserSession(prof.id);
+    const refreshed = await buildUserSession(prof.id, { bypassCache: true });
     await writeAuditLog({
       session: req.session!,
       activeRole: req.activeRole,
@@ -1097,7 +1098,7 @@ coreRouter.put(
 
       await db.update(profiles).set(updates).where(eq(profiles.id, prof.id));
 
-      const refreshed = await buildUserSession(prof.id);
+      const refreshed = await buildUserSession(prof.id, { bypassCache: true });
       if (refreshed) {
         await writeAuditLog({
           session: refreshed,
@@ -1160,7 +1161,7 @@ coreRouter.post('/auth/change-password', requireAuth, async (req: AuthRequest, r
       rememberDevice: true,
       maxAgeSeconds: srvSess.maxAgeSeconds,
     });
-    const refreshed = await buildUserSession(prof.id);
+    const refreshed = await buildUserSession(prof.id, { bypassCache: true });
     if (refreshed) {
       await writeAuditLog({
         session: refreshed,
@@ -1187,40 +1188,71 @@ coreRouter.post('/auth/change-password', requireAuth, async (req: AuthRequest, r
 coreRouter.get('/context', requireAuth, async (req: AuthRequest, res) => {
   try {
     await ensureCoreSetup();
-    const [years, sems, clsRows, subjRows, csRows, hrRows, tRows, cats, tpls, appSettings] =
-      await Promise.all([
-        db.select().from(academicYears).orderBy(desc(academicYears.name)),
-        db.select().from(semesters).orderBy(asc(semesters.number)),
-        db.select().from(classes).orderBy(asc(classes.genderGroup), asc(classes.levelOrder), asc(classes.name)),
-        db.select().from(subjects).orderBy(asc(subjects.displayOrder), asc(subjects.name)),
-        db.select().from(classSubjects).orderBy(asc(classSubjects.displayOrder)),
-        db.select().from(homeroomAssignments),
-        db.select().from(teachers),
-        db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
-        db.select().from(competencyTemplates),
-        getAppSettings(),
-      ]);
+    const isAdmin = isSessionAdmin(req.session);
+    const [
+      years,
+      sems,
+      clsRows,
+      subjRows,
+      csRows,
+      hrRows,
+      tRows,
+      cats,
+      tpls,
+      appSettings,
+      stuCountRows,
+      gradeSubjectRows,
+    ] = await Promise.all([
+      db.select().from(academicYears).orderBy(desc(academicYears.name)),
+      db.select().from(semesters).orderBy(asc(semesters.number)),
+      db.select().from(classes).orderBy(asc(classes.genderGroup), asc(classes.levelOrder), asc(classes.name)),
+      db.select().from(subjects).orderBy(asc(subjects.displayOrder), asc(subjects.name)),
+      db.select().from(classSubjects).orderBy(asc(classSubjects.displayOrder)),
+      db.select().from(homeroomAssignments),
+      db
+        .select({ id: teachers.id, fullName: teachers.fullName, title: teachers.title })
+        .from(teachers),
+      db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
+      db.select().from(competencyTemplates),
+      getAppSettings(),
+      db
+        .select({
+          classId: students.currentClassId,
+          cnt: sql<number>`count(*)::int`,
+        })
+        .from(students)
+        .where(eq(students.status, 'active'))
+        .groupBy(students.currentClassId),
+      isAdmin
+        ? db.selectDistinct({ subjectId: grades.subjectId }).from(grades)
+        : Promise.resolve([] as Array<{ subjectId: number }>),
+    ]);
 
     const yearMap = new Map(years.map((y) => [y.id, y.name]));
     const teacherMap = new Map(tRows.map((t) => [t.id, t]));
-    const stuCounts = await db
-      .select({ classId: students.currentClassId })
-      .from(students)
-      .where(eq(students.status, 'active'));
     const countByClass = new Map<number, number>();
-    for (const sc of stuCounts) {
-      if (sc.classId) countByClass.set(sc.classId, (countByClass.get(sc.classId) || 0) + 1);
+    for (const sc of stuCountRows) {
+      if (sc.classId) countByClass.set(sc.classId, Number(sc.cnt) || 0);
     }
 
-    const gradeSubjectRows = await db.select({ subjectId: grades.subjectId }).from(grades);
+    const hrByClassYear = new Map<string, number>();
+    for (const h of hrRows) {
+      hrByClassYear.set(`${h.classId}:${h.academicYearId}`, h.teacherId);
+    }
+
+    const csByClass = new Map<number, number[]>();
+    for (const cs of csRows) {
+      const arr = csByClass.get(cs.classId) || [];
+      arr.push(cs.subjectId);
+      csByClass.set(cs.classId, arr);
+    }
+
     const usedSubjectIds = new Set(gradeSubjectRows.map((g) => g.subjectId));
 
     const enrichedClasses = clsRows.map((c) => {
-      const hr = hrRows.find((h) => h.classId === c.id && h.academicYearId === c.academicYearId);
-      const hrTeacher = hr ? teacherMap.get(hr.teacherId) : null;
-      const mappedSubjIds = csRows
-        .filter((cs) => cs.classId === c.id)
-        .map((cs) => cs.subjectId);
+      const hrTid = hrByClassYear.get(`${c.id}:${c.academicYearId}`);
+      const hrTeacher = hrTid ? teacherMap.get(hrTid) : null;
+      const mappedSubjIds = csByClass.get(c.id) || [];
       return {
         ...c,
         genderGroup: (c.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
@@ -1269,8 +1301,10 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
     const session = req.session!;
     const isAdmin = isSessionAdmin(session);
 
-    const years = await db.select().from(academicYears).orderBy(desc(academicYears.name));
-    const sems = await db.select().from(semesters).orderBy(asc(semesters.number));
+    const [years, sems] = await Promise.all([
+      db.select().from(academicYears).orderBy(desc(academicYears.name)),
+      db.select().from(semesters).orderBy(asc(semesters.number)),
+    ]);
 
     const activeSemester =
       (requestedSemId ? sems.find((s) => s.id === requestedSemId) : null) ||
@@ -1281,64 +1315,232 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
       ? years.find((y) => y.id === activeSemester.academicYearId) || null
       : years.find((y) => y.isActive) || years[0] || null;
 
-    const [allClasses, allSubjects, allTeachers, allStudents, allCS, allTA, allHA] =
-      await Promise.all([
-        activeYear
-          ? db.select().from(classes).where(and(eq(classes.academicYearId, activeYear.id), eq(classes.isActive, true)))
-          : db.select().from(classes).where(eq(classes.isActive, true)),
-        db.select().from(subjects).where(eq(subjects.isActive, true)).orderBy(asc(subjects.displayOrder)),
-        db.select().from(teachers).where(eq(teachers.isActive, true)),
-        db.select().from(students).where(eq(students.status, 'active')),
-        db.select().from(classSubjects),
-        activeYear
-          ? db.select().from(teacherAssignments).where(eq(teacherAssignments.academicYearId, activeYear.id))
-          : db.select().from(teacherAssignments),
-        activeYear
-          ? db.select().from(homeroomAssignments).where(eq(homeroomAssignments.academicYearId, activeYear.id))
-          : db.select().from(homeroomAssignments),
-      ]);
+    const teacherAllowedClassIds = !isAdmin
+      ? Array.from(
+          new Set<number>([
+            ...session.homeroomClassIds,
+            ...session.teacherAssignments.map((a) => a.classId),
+          ])
+        )
+      : null;
 
-    const enrollments = activeYear
-      ? await db.select().from(studentEnrollments).where(eq(studentEnrollments.academicYearId, activeYear.id))
-      : [];
+    const hasTeacherScope = !isAdmin && teacherAllowedClassIds && teacherAllowedClassIds.length === 0;
 
-    const semGrades = activeSemester
-      ? await db.select().from(grades).where(eq(grades.semesterId, activeSemester.id))
-      : [];
-    const semRCs = activeSemester
-      ? await db.select().from(reportCards).where(eq(reportCards.semesterId, activeSemester.id))
-      : [];
+    const [
+      allClasses,
+      allSubjects,
+      allTeachers,
+      allStudents,
+      allCS,
+      allTA,
+      allHA,
+      enrollments,
+      semGrades,
+      semRCs,
+    ] = hasTeacherScope
+      ? [[], [], [], [], [], [], [], [], [], []]
+      : await Promise.all([
+          activeYear
+            ? db
+                .select()
+                .from(classes)
+                .where(
+                  teacherAllowedClassIds
+                    ? and(
+                        eq(classes.academicYearId, activeYear.id),
+                        eq(classes.isActive, true),
+                        inArray(classes.id, teacherAllowedClassIds)
+                      )
+                    : and(eq(classes.academicYearId, activeYear.id), eq(classes.isActive, true))
+                )
+            : db
+                .select()
+                .from(classes)
+                .where(
+                  teacherAllowedClassIds
+                    ? and(eq(classes.isActive, true), inArray(classes.id, teacherAllowedClassIds))
+                    : eq(classes.isActive, true)
+                ),
+          db
+            .select({ id: subjects.id, name: subjects.name, displayOrder: subjects.displayOrder })
+            .from(subjects)
+            .where(eq(subjects.isActive, true))
+            .orderBy(asc(subjects.displayOrder)),
+          db
+            .select({
+              id: teachers.id,
+              fullName: teachers.fullName,
+              title: teachers.title,
+              profileId: teachers.profileId,
+            })
+            .from(teachers)
+            .where(eq(teachers.isActive, true)),
+          db
+            .select({
+              id: students.id,
+              fullName: students.fullName,
+              nis: students.nis,
+              nism: students.nism,
+              nisn: students.nisn,
+              gender: students.gender,
+              currentClassId: students.currentClassId,
+            })
+            .from(students)
+            .where(
+              teacherAllowedClassIds
+                ? and(
+                    eq(students.status, 'active'),
+                    inArray(students.currentClassId, teacherAllowedClassIds)
+                  )
+                : eq(students.status, 'active')
+            ),
+          teacherAllowedClassIds
+            ? db
+                .select({ classId: classSubjects.classId, subjectId: classSubjects.subjectId })
+                .from(classSubjects)
+                .where(inArray(classSubjects.classId, teacherAllowedClassIds))
+            : db
+                .select({ classId: classSubjects.classId, subjectId: classSubjects.subjectId })
+                .from(classSubjects),
+          activeYear
+            ? db
+                .select({
+                  teacherId: teacherAssignments.teacherId,
+                  classId: teacherAssignments.classId,
+                  subjectId: teacherAssignments.subjectId,
+                })
+                .from(teacherAssignments)
+                .where(
+                  teacherAllowedClassIds
+                    ? and(
+                        eq(teacherAssignments.academicYearId, activeYear.id),
+                        inArray(teacherAssignments.classId, teacherAllowedClassIds)
+                      )
+                    : eq(teacherAssignments.academicYearId, activeYear.id)
+                )
+            : db
+                .select({
+                  teacherId: teacherAssignments.teacherId,
+                  classId: teacherAssignments.classId,
+                  subjectId: teacherAssignments.subjectId,
+                })
+                .from(teacherAssignments),
+          activeYear
+            ? db
+                .select({
+                  classId: homeroomAssignments.classId,
+                  teacherId: homeroomAssignments.teacherId,
+                })
+                .from(homeroomAssignments)
+                .where(
+                  teacherAllowedClassIds
+                    ? and(
+                        eq(homeroomAssignments.academicYearId, activeYear.id),
+                        inArray(homeroomAssignments.classId, teacherAllowedClassIds)
+                      )
+                    : eq(homeroomAssignments.academicYearId, activeYear.id)
+                )
+            : db
+                .select({
+                  classId: homeroomAssignments.classId,
+                  teacherId: homeroomAssignments.teacherId,
+                })
+                .from(homeroomAssignments),
+          activeYear
+            ? db
+                .select({
+                  studentId: studentEnrollments.studentId,
+                  classId: studentEnrollments.classId,
+                })
+                .from(studentEnrollments)
+                .where(
+                  teacherAllowedClassIds
+                    ? and(
+                        eq(studentEnrollments.academicYearId, activeYear.id),
+                        inArray(studentEnrollments.classId, teacherAllowedClassIds)
+                      )
+                    : eq(studentEnrollments.academicYearId, activeYear.id)
+                )
+            : Promise.resolve([] as Array<{ studentId: number; classId: number }>),
+          // Narrow select: omit huge competencyText & advice columns (90%+ smaller DB payload!)
+          activeSemester
+            ? db
+                .select({
+                  studentId: grades.studentId,
+                  subjectId: grades.subjectId,
+                  score: grades.score,
+                  isNotApplicable: grades.isNotApplicable,
+                })
+                .from(grades)
+                .where(
+                  teacherAllowedClassIds
+                    ? and(
+                        eq(grades.semesterId, activeSemester.id),
+                        inArray(grades.classId, teacherAllowedClassIds)
+                      )
+                    : eq(grades.semesterId, activeSemester.id)
+                )
+            : Promise.resolve(
+                [] as Array<{
+                  studentId: number;
+                  subjectId: number;
+                  score: number | null;
+                  isNotApplicable: boolean;
+                }>
+              ),
+          activeSemester
+            ? db
+                .select({
+                  studentId: reportCards.studentId,
+                  status: reportCards.status,
+                })
+                .from(reportCards)
+                .where(
+                  teacherAllowedClassIds
+                    ? and(
+                        eq(reportCards.semesterId, activeSemester.id),
+                        inArray(reportCards.classId, teacherAllowedClassIds)
+                      )
+                    : eq(reportCards.semesterId, activeSemester.id)
+                )
+            : Promise.resolve([] as Array<{ studentId: number; status: string }>),
+        ]);
 
     // Role scoping (Guru sees both their subject-taught classes AND their homeroom classes automatically)
-    let scopedClasses = allClasses;
-    let scopedAssignments = allTA;
-    if (!isAdmin) {
-      const allowedClassIds = new Set<number>([
-        ...session.homeroomClassIds,
-        ...session.teacherAssignments.map((a) => a.classId),
-      ]);
-      scopedClasses = allClasses.filter((c) => allowedClassIds.has(c.id));
-      scopedAssignments = allTA.filter(
-        (ta) => ta.teacherId === session.teacherId || session.homeroomClassIds.includes(ta.classId)
-      );
-    }
+    const scopedClasses = allClasses;
+    const scopedAssignments = isAdmin
+      ? allTA
+      : allTA.filter(
+          (ta) => ta.teacherId === session.teacherId || session.homeroomClassIds.includes(ta.classId)
+        );
 
     const scopedClassIds = new Set(scopedClasses.map((c) => c.id));
     const classStudentMap = new Map<number, typeof allStudents>();
     const studentById = new Map(allStudents.map((s) => [s.id, s]));
 
+    // Pre-group enrollments and direct students by classId (O(N) instead of O(C*N))
+    const enrByClass = new Map<number, typeof allStudents>();
+    for (const e of enrollments) {
+      const st = studentById.get(e.studentId);
+      if (!st) continue;
+      const arr = enrByClass.get(e.classId) || [];
+      arr.push(st);
+      enrByClass.set(e.classId, arr);
+    }
+    const directByClass = new Map<number, typeof allStudents>();
+    for (const st of allStudents) {
+      if (!st.currentClassId) continue;
+      const arr = directByClass.get(st.currentClassId) || [];
+      arr.push(st);
+      directByClass.set(st.currentClassId, arr);
+    }
+
     for (const c of scopedClasses) {
-      const enrForClass = enrollments
-        .filter((e) => e.classId === c.id)
-        .map((e) => studentById.get(e.studentId))
-        .filter((s): s is (typeof allStudents)[number] => Boolean(s));
-      if (enrForClass.length > 0) {
+      const enrForClass = enrByClass.get(c.id);
+      if (enrForClass && enrForClass.length > 0) {
         classStudentMap.set(c.id, enrForClass);
       } else {
-        classStudentMap.set(
-          c.id,
-          allStudents.filter((s) => s.currentClassId === c.id)
-        );
+        classStudentMap.set(c.id, directByClass.get(c.id) || []);
       }
     }
 
@@ -1348,6 +1550,15 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
         gradeKeySet.add(`${g.studentId}:${g.subjectId}`);
       }
     }
+
+    const rcStatusByStudent = new Map(semRCs.map((r) => [r.studentId, r.status]));
+    const csByClass = new Map<number, number[]>();
+    for (const cs of allCS) {
+      const arr = csByClass.get(cs.classId) || [];
+      arr.push(cs.subjectId);
+      csByClass.set(cs.classId, arr);
+    }
+    const haByClass = new Map(allHA.map((h) => [h.classId, h.teacherId]));
 
     const teacherById = new Map(allTeachers.map((t) => [t.id, t]));
     const subjectById = new Map(allSubjects.map((s) => [s.id, s]));
@@ -1364,7 +1575,7 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
 
     for (const c of scopedClasses) {
       const cStudents = classStudentMap.get(c.id) || [];
-      let cSubjectIds = allCS.filter((cs) => cs.classId === c.id).map((cs) => cs.subjectId);
+      let cSubjectIds = csByClass.get(c.id) || [];
       if (cSubjectIds.length === 0) cSubjectIds = allSubjects.map((s) => s.id);
       if (!isAdmin && !session.homeroomClassIds.includes(c.id)) {
         const mySubjs = new Set(
@@ -1391,8 +1602,7 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
           subjectTotals.set(sid, stAcc);
         }
 
-        const rc = semRCs.find((r) => r.studentId === st.id);
-        if (rc?.status === 'sudah_difinalisasi') {
+        if (rcStatusByStudent.get(st.id) === 'sudah_difinalisasi') {
           reportsFinalized++;
           classFinalized++;
         }
@@ -1416,8 +1626,8 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
       totalSlots += classTotal;
       filledSlots += classFilled;
 
-      const hr = allHA.find((h) => h.classId === c.id);
-      const hrTeacher = hr ? teacherById.get(hr.teacherId) : null;
+      const hrTid = haByClass.get(c.id);
+      const hrTeacher = hrTid ? teacherById.get(hrTid) : null;
       classProgress.push({
         classId: c.id,
         className: c.name,
@@ -1597,65 +1807,88 @@ coreRouter.get('/students', requireAuth, async (req: AuthRequest, res) => {
     const classId = Number(req.query.classId || 0);
     const gender = String(req.query.gender || 'all').toUpperCase();
     const status = String(req.query.status || 'all');
+    const lite = req.query.lite === '1';
     const session = req.session!;
+    const isAdmin = isSessionAdmin(session);
 
-    const [allStudents, allClasses, gradeStuRows, reportStuRows] = await Promise.all([
-      db.select().from(students).orderBy(asc(students.fullName)),
-      db.select().from(classes),
-      db.select({ studentId: grades.studentId }).from(grades),
-      db.select({ studentId: reportCards.studentId, isLocked: reportCards.isLocked }).from(reportCards),
+    const conditions = [];
+    if (!isAdmin) {
+      const allowedClassIds = Array.from(
+        new Set<number>([
+          ...session.homeroomClassIds,
+          ...session.teacherAssignments.map((a) => a.classId),
+        ])
+      );
+      if (allowedClassIds.length === 0) {
+        return res.json([]);
+      }
+      conditions.push(inArray(students.currentClassId, allowedClassIds));
+    }
+    if (gender === 'L' || gender === 'P') {
+      conditions.push(eq(students.gender, gender));
+    }
+    if (classId) {
+      conditions.push(eq(students.currentClassId, classId));
+    }
+    if (status !== 'all') {
+      conditions.push(eq(students.status, status));
+    }
+
+    const needHistoryMeta = isAdmin && !lite;
+
+    const [filteredStudents, allClasses, gradeStuRows, reportStuRows] = await Promise.all([
+      conditions.length > 0
+        ? db
+            .select()
+            .from(students)
+            .where(and(...conditions))
+            .orderBy(asc(students.fullName))
+        : db.select().from(students).orderBy(asc(students.fullName)),
+      db.select({ id: classes.id, name: classes.name }).from(classes),
+      needHistoryMeta
+        ? db.selectDistinct({ studentId: grades.studentId }).from(grades)
+        : Promise.resolve([] as Array<{ studentId: number }>),
+      needHistoryMeta
+        ? db
+            .select({
+              studentId: reportCards.studentId,
+              hasLocked: sql<boolean>`bool_or(${reportCards.isLocked})`,
+            })
+            .from(reportCards)
+            .groupBy(reportCards.studentId)
+        : Promise.resolve([] as Array<{ studentId: number; hasLocked: boolean }>),
     ]);
 
-    const classMap = new Map(allClasses.map((c) => [c.id, c]));
+    const classMap = new Map(allClasses.map((c) => [c.id, c.name]));
     const historySet = new Set<number>([
       ...gradeStuRows.map((g) => g.studentId),
       ...reportStuRows.map((r) => r.studentId),
     ]);
     const finalizedSet = new Set<number>(
-      reportStuRows.filter((r) => r.isLocked).map((r) => r.studentId)
+      reportStuRows.filter((r) => r.hasLocked).map((r) => r.studentId)
     );
 
-    let allowedClassIds: Set<number> | null = null;
-    if (!isSessionAdmin(session)) {
-      allowedClassIds = new Set<number>([
-        ...session.homeroomClassIds,
-        ...session.teacherAssignments.map((a) => a.classId),
-      ]);
-    }
-
-    let filtered = allStudents;
-    if (allowedClassIds !== null) {
-      filtered = filtered.filter((s) => s.currentClassId && allowedClassIds!.has(s.currentClassId));
-    }
-    if (gender === 'L' || gender === 'P') {
-      filtered = filtered.filter((s) => (s.gender || 'L') === gender);
-    }
-    if (classId) {
-      filtered = filtered.filter((s) => s.currentClassId === classId);
-    }
-    if (status !== 'all') {
-      filtered = filtered.filter((s) => s.status === status);
-    }
-    if (q) {
-      filtered = filtered.filter((s) => {
-        const stuNis = getStudentNis(s).toLowerCase();
-        return (
-          s.fullName.toLowerCase().includes(q) ||
-          stuNis.includes(q) ||
-          (s.nism && s.nism.toLowerCase().includes(q)) ||
-          (s.nisn && s.nisn.toLowerCase().includes(q))
-        );
-      });
-    }
+    const filtered = q
+      ? filteredStudents.filter((s) => {
+          const stuNis = getStudentNis(s).toLowerCase();
+          return (
+            s.fullName.toLowerCase().includes(q) ||
+            stuNis.includes(q) ||
+            (s.nism && s.nism.toLowerCase().includes(q)) ||
+            (s.nisn && s.nisn.toLowerCase().includes(q))
+          );
+        })
+      : filteredStudents;
 
     res.json(
       filtered.map((s) => ({
         ...s,
         nis: getStudentNis(s) || null,
         gender: (s.gender === 'P' ? 'P' : 'L') as 'L' | 'P',
-        currentClassName: s.currentClassId ? classMap.get(s.currentClassId)?.name || null : null,
-        hasAcademicHistory: historySet.has(s.id),
-        hasFinalizedReport: finalizedSet.has(s.id),
+        currentClassName: s.currentClassId ? classMap.get(s.currentClassId) || null : null,
+        generalClass: s.generalClass || '',
+        hasAcademicHistory: needHistoryMeta ? historySet.has(s.id) : false,
+        hasFinalizedReport: needHistoryMeta ? finalizedSet.has(s.id) : false,
       }))
     );
   } catch (error) {
@@ -1764,6 +1997,7 @@ coreRouter.post('/students', requireAuth, requireRole(['admin']), async (req: Au
           birthDate: String(body.birthDate || '').trim(),
           currentClassId,
           pesantrenClass: String(body.pesantrenClass || 'IV (Empat)').trim(),
+          generalClass: String(body.generalClass || '').trim().slice(0, 80),
           parentName: String(body.parentName || '').trim(),
           parentWhatsapp: String(body.parentWhatsapp || '').trim(),
           address: String(body.address || '').trim(),
@@ -1785,6 +2019,7 @@ coreRouter.post('/students', requireAuth, requireRole(['admin']), async (req: Au
             classId: cls.id,
             academicYearId: cls.academicYearId,
             pesantrenClass: inserted.pesantrenClass || cls.pesantrenLevel || 'IV (Empat)',
+            generalClass: inserted.generalClass || '',
             status: 'active',
             isDemo: false,
           })
@@ -1855,6 +2090,10 @@ coreRouter.put('/students/:id', requireAuth, requireRole(['admin']), async (req:
             body.pesantrenClass !== undefined
               ? String(body.pesantrenClass).trim()
               : existing.pesantrenClass,
+          generalClass:
+            body.generalClass !== undefined
+              ? String(body.generalClass).trim().slice(0, 80)
+              : existing.generalClass,
           parentName: body.parentName !== undefined ? String(body.parentName).trim() : existing.parentName,
           parentWhatsapp:
             body.parentWhatsapp !== undefined
@@ -1880,6 +2119,7 @@ coreRouter.put('/students/:id', requireAuth, requireRole(['admin']), async (req:
             classId: cls.id,
             academicYearId: cls.academicYearId,
             pesantrenClass: updated.pesantrenClass || cls.pesantrenLevel || 'IV (Empat)',
+            generalClass: updated.generalClass || '',
             status: 'active',
             isDemo: updated.isDemo,
           })
@@ -1888,6 +2128,7 @@ coreRouter.put('/students/:id', requireAuth, requireRole(['admin']), async (req:
             set: {
               classId: cls.id,
               pesantrenClass: updated.pesantrenClass || cls.pesantrenLevel || 'IV (Empat)',
+              generalClass: updated.generalClass || '',
             },
           });
       }
@@ -1900,14 +2141,90 @@ coreRouter.put('/students/:id', requireAuth, requireRole(['admin']), async (req:
       entityType: 'student',
       entityId: id,
       summary: `Memperbarui data santri: ${updated.fullName}${existing.nis !== updated.nis ? ` (NIS: ${existing.nis || '-'} -> ${updated.nis || '-'})` : ''}`,
-      oldValue: { fullName: existing.fullName, nis: existing.nis, gender: existing.gender, currentClassId: existing.currentClassId },
-      newValue: { fullName: updated.fullName, nis: updated.nis, gender: updated.gender, currentClassId: updated.currentClassId },
+      oldValue: { fullName: existing.fullName, nis: existing.nis, gender: existing.gender, currentClassId: existing.currentClassId, generalClass: existing.generalClass },
+      newValue: { fullName: updated.fullName, nis: updated.nis, gender: updated.gender, currentClassId: updated.currentClassId, generalClass: updated.generalClass },
     });
     broadcastEvent('data:changed', { entity: 'student' });
     res.json(updated);
   } catch (error) {
     console.error('Update student error:', error);
     res.status(500).json({ error: 'Gagal memperbarui data santri.' });
+  }
+});
+
+// Update Kelas Umum manual oleh Admin, Wali Kelas, atau Guru Pengajar santri terkait
+coreRouter.put('/students/:id/general-class', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!id) return res.status(400).json({ error: 'ID santri tidak valid.' });
+    const generalClass = String(req.body?.generalClass ?? '').trim().slice(0, 80);
+    const semesterId = Number(req.body?.semesterId || 0);
+
+    const studentRow = (await db.select().from(students).where(eq(students.id, id)).limit(1))[0];
+    if (!studentRow) return res.status(404).json({ error: 'Santri tidak ditemukan.' });
+
+    const session = req.session!;
+    if (!isSessionAdmin(session)) {
+      const allowedClassIds = new Set<number>([
+        ...session.homeroomClassIds,
+        ...session.teacherAssignments.map((a) => a.classId),
+      ]);
+      const studentEnr = await db
+        .select({ classId: studentEnrollments.classId })
+        .from(studentEnrollments)
+        .where(eq(studentEnrollments.studentId, id));
+      const stuClasses = new Set<number>(studentEnr.map((e) => e.classId));
+      if (studentRow.currentClassId) stuClasses.add(studentRow.currentClassId);
+      const hasAccess = Array.from(stuClasses).some((cid) => allowedClassIds.has(cid));
+      if (!hasAccess) {
+        return res.status(403).json({
+          error: 'Anda tidak memiliki akses untuk mengubah Kelas Umum santri ini.',
+        });
+      }
+    }
+
+    await db
+      .update(students)
+      .set({ generalClass, updatedAt: new Date() })
+      .where(eq(students.id, id));
+
+    let targetYearId = 0;
+    if (semesterId) {
+      const sem = (await db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1))[0];
+      if (sem) targetYearId = sem.academicYearId;
+    } else if (studentRow.currentClassId) {
+      const cls = (await db.select().from(classes).where(eq(classes.id, studentRow.currentClassId)).limit(1))[0];
+      if (cls) targetYearId = cls.academicYearId;
+    }
+
+    if (targetYearId) {
+      await db
+        .update(studentEnrollments)
+        .set({ generalClass })
+        .where(
+          and(
+            eq(studentEnrollments.studentId, id),
+            eq(studentEnrollments.academicYearId, targetYearId)
+          )
+        );
+    }
+
+    await writeAuditLog({
+      session,
+      activeRole: req.activeRole,
+      action: 'UPDATE_STUDENT_GENERAL_CLASS',
+      entityType: 'student',
+      entityId: id,
+      summary: `Mengisi Kelas Umum ${studentRow.fullName}: "${studentRow.generalClass || '-'}" → "${generalClass || '-'}"`,
+      oldValue: { generalClass: studentRow.generalClass || '' },
+      newValue: { generalClass },
+    });
+
+    broadcastEvent('data:changed', { entity: 'student' });
+    res.json({ ok: true, id, generalClass });
+  } catch (error) {
+    console.error('Update general class error:', error);
+    res.status(500).json({ error: 'Gagal menyimpan Kelas Umum santri.' });
   }
 });
 

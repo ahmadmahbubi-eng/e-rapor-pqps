@@ -89,52 +89,56 @@ export const ReportSheetF4: React.FC<ReportSheetF4Props> = ({ report }) => {
       {/* 2. IDENTITAS SANTRI (NIS TUNGGAL) */}
       <div className="grid grid-cols-12 gap-x-4 text-[8.5pt] leading-[1.45] mt-3 mb-2.5">
         <div className="col-span-7 space-y-0.5">
-          <div className="grid grid-cols-12">
-            <span className="col-span-4">Nama Santri</span>
-            <span className="col-span-8 font-bold uppercase">
-              : {report.student.fullName}
-            </span>
+          <div className="grid grid-cols-[29mm_3mm_1fr] items-start">
+            <span>Nama Santri</span>
+            <span className="font-normal text-center">:</span>
+            <span className="font-bold uppercase">{report.student.fullName}</span>
           </div>
           {srf.showNis !== false && (
-            <div className="grid grid-cols-12">
-              <span className="col-span-4">NIS</span>
-              <span className="col-span-8 font-mono-num">: {studentNis}</span>
+            <div className="grid grid-cols-[29mm_3mm_1fr] items-start">
+              <span>NIS</span>
+              <span className="font-normal text-center">:</span>
+              <span className="font-mono-num">{studentNis}</span>
             </div>
           )}
-          <div className="grid grid-cols-12">
-            <span className="col-span-4">Nama Pesantren</span>
-            <span className="col-span-8">: {report.settings.institutionName}</span>
+          <div className="grid grid-cols-[29mm_3mm_1fr] items-start">
+            <span>Nama Pesantren</span>
+            <span className="font-normal text-center">:</span>
+            <span>{report.settings.institutionName}</span>
           </div>
           {srf.showAddress !== false && (
-            <div className="grid grid-cols-12">
-              <span className="col-span-4">Alamat Pesantren</span>
-              <span className="col-span-8">: {report.settings.address}</span>
+            <div className="grid grid-cols-[29mm_3mm_1fr] items-start">
+              <span>Alamat Pesantren</span>
+              <span className="font-normal text-center">:</span>
+              <span>{report.settings.address}</span>
             </div>
           )}
         </div>
 
         <div className="col-span-5 space-y-0.5">
           {srf.showPesantrenClass !== false && (
-            <div className="grid grid-cols-12">
-              <span className="col-span-6">Kelas Pesantren</span>
-              <span className="col-span-6">
-                : {report.student.pesantrenClass || report.classInfo.pesantrenLevel}
-              </span>
+            <div className="grid grid-cols-[27mm_3mm_1fr] items-start">
+              <span>Kelas Pesantren</span>
+              <span className="font-normal text-center">:</span>
+              <span>{report.student.pesantrenClass || report.classInfo.pesantrenLevel}</span>
             </div>
           )}
           {srf.showClass !== false && (
-            <div className="grid grid-cols-12">
-              <span className="col-span-6">Kelas</span>
-              <span className="col-span-6">: {report.classInfo.name}</span>
+            <div className="grid grid-cols-[27mm_3mm_1fr] items-start">
+              <span>Kelas Umum</span>
+              <span className="font-normal text-center">:</span>
+              <span>{report.student.generalClass?.trim() || '-'}</span>
             </div>
           )}
-          <div className="grid grid-cols-12">
-            <span className="col-span-6">Semester</span>
-            <span className="col-span-6">: {report.semester.name}</span>
+          <div className="grid grid-cols-[27mm_3mm_1fr] items-start">
+            <span>Semester</span>
+            <span className="font-normal text-center">:</span>
+            <span>{report.semester.name}</span>
           </div>
-          <div className="grid grid-cols-12">
-            <span className="col-span-6">Tahun Pelajaran</span>
-            <span className="col-span-6 font-mono-num">: {report.academicYear.name}</span>
+          <div className="grid grid-cols-[27mm_3mm_1fr] items-start">
+            <span>Tahun Pelajaran</span>
+            <span className="font-normal text-center">:</span>
+            <span className="font-mono-num">{report.academicYear.name}</span>
           </div>
         </div>
       </div>

@@ -162,6 +162,13 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
     setSaveState('idle');
   };
 
+  // Manual Kelas Umum draft state (dirty-safe against realtimeTick polling)
+  const [generalClassDraft, setGeneralClassDraft] = useState('');
+  const [generalClassSaving, setGeneralClassSaving] = useState(false);
+  const [generalClassMsg, setGeneralClassMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const generalClassDirtyRef = useRef<boolean>(false);
+  const generalClassStudentIdRef = useRef<number | null>(null);
+
   // Conflict modal state
   const [conflictState, setConflictState] = useState<{
     serverGrade: GradeDTO;
@@ -213,7 +220,7 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
       setStudentsLoadError(null);
       try {
         const list = await apiRequest<StudentDTO[]>(
-          `/students?status=active&gender=${genderTab}`
+          `/students?status=active&gender=${genderTab}&lite=1`
         );
         setStudents(list);
         if (initialStudentId && list.some((s) => s.id === initialStudentId)) {
@@ -248,6 +255,54 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
     () => students.find((s) => s.id === selectedStudentId) || null,
     [students, selectedStudentId]
   );
+
+  // Sync manual Kelas Umum draft only on student switch or clean background refresh
+  useEffect(() => {
+    const sid = selectedStudent?.id ?? null;
+    if (generalClassStudentIdRef.current !== sid) {
+      generalClassStudentIdRef.current = sid;
+      generalClassDirtyRef.current = false;
+      setGeneralClassMsg(null);
+      setGeneralClassDraft(selectedStudent?.generalClass || '');
+    } else if (!generalClassDirtyRef.current && selectedStudent) {
+      setGeneralClassDraft(selectedStudent.generalClass || '');
+    }
+  }, [selectedStudent]);
+
+  const handleSaveGeneralClass = async () => {
+    if (!selectedStudent) return;
+    setGeneralClassSaving(true);
+    setGeneralClassMsg(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; id: number; generalClass: string }>(
+        `/students/${selectedStudent.id}/general-class`,
+        {
+          method: 'PUT',
+          body: {
+            generalClass: generalClassDraft.trim(),
+            semesterId: selectedSemester?.id || 0,
+          },
+        }
+      );
+      generalClassDirtyRef.current = false;
+      setGeneralClassDraft(res.generalClass);
+      setStudents((prev) =>
+        prev.map((s) =>
+          s.id === selectedStudent.id ? { ...s, generalClass: res.generalClass } : s
+        )
+      );
+      setGeneralClassMsg({ type: 'ok', text: 'Tersimpan' });
+      onDataMutated();
+      setTimeout(() => setGeneralClassMsg(null), 2500);
+    } catch (err) {
+      setGeneralClassMsg({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Gagal menyimpan',
+      });
+    } finally {
+      setGeneralClassSaving(false);
+    }
+  };
 
   const studentAllowedSubjects = useMemo(
     () => getAllowedSubjectsForClass(selectedStudent?.currentClassId ?? null),
@@ -547,7 +602,7 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
     }
     try {
       const [clsStudents, existingGrades] = await Promise.all([
-        apiRequest<StudentDTO[]>(`/students?status=active&classId=${batchClassId}`),
+        apiRequest<StudentDTO[]>(`/students?status=active&classId=${batchClassId}&lite=1`),
         apiRequest<GradeDTO[]>(
           `/grades?semesterId=${selectedSemester.id}&classId=${batchClassId}&subjectId=${batchSubjectId}`
         ),
@@ -936,22 +991,71 @@ export const GradeInputView: React.FC<GradeInputViewProps> = ({
             ) : (
               <div className="space-y-5">
                 {/* Student Identity Header */}
-                <div className="pb-4 border-b border-[#E2E8E5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-lg font-bold font-display text-[#111815]">
-                      {selectedStudent.fullName}
-                    </h3>
-                    <p className="text-xs text-[#55665F] mt-1 font-mono-num">
-                      Kelas {selectedStudent.currentClassName || '-'} · NIS{' '}
-                      {getStudentNis(selectedStudent) || '-'}
-                    </p>
+                <div className="pb-4 border-b border-[#E2E8E5] space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-lg font-bold font-display text-[#111815]">
+                        {selectedStudent.fullName}
+                      </h3>
+                      <p className="text-xs text-[#55665F] mt-1 font-mono-num">
+                        Kelas Pesantren: {selectedStudent.pesantrenClass || selectedStudent.currentClassName || '-'} · NIS{' '}
+                        {getStudentNis(selectedStudent) || '-'}
+                      </p>
+                    </div>
+                    {gradeLocked && (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#9A7114]">
+                        <Lock className="w-3.5 h-3.5" />
+                        Rapor Terkunci
+                      </span>
+                    )}
                   </div>
-                  {gradeLocked && (
-                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#9A7114]">
-                      <Lock className="w-3.5 h-3.5" />
-                      Rapor Terkunci
-                    </span>
-                  )}
+
+                  {/* Manual Kelas Umum input (accessible to Guru, Wali Kelas, Admin) */}
+                  <div className="flex flex-wrap items-center gap-2 bg-[#F6F8F7] border border-[#E2E8E5] rounded-xl px-3 py-2">
+                    <label
+                      htmlFor="inline-general-class"
+                      className="text-xs font-semibold text-[#111815] whitespace-nowrap"
+                    >
+                      Kelas Umum:
+                    </label>
+                    <input
+                      id="inline-general-class"
+                      type="text"
+                      maxLength={80}
+                      value={generalClassDraft}
+                      onChange={(e) => {
+                        generalClassDirtyRef.current = true;
+                        setGeneralClassDraft(e.target.value);
+                        setGeneralClassMsg(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSaveGeneralClass();
+                        }
+                      }}
+                      placeholder="Isi manual, mis: VII SMP / Kelas 5 SD"
+                      className="flex-1 min-w-[170px] h-9 px-3 rounded-lg border border-[#CBD5D0] bg-white text-xs text-[#111815] focus:outline-none focus:border-[#0B4F35]"
+                    />
+                    <button
+                      type="button"
+                      disabled={generalClassSaving}
+                      onClick={handleSaveGeneralClass}
+                      className="h-9 px-3 rounded-lg bg-[#0B4F35] text-white text-xs font-semibold hover:bg-[#073825] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      {generalClassSaving ? 'Menyimpan...' : 'Simpan'}
+                    </button>
+                    {generalClassMsg && (
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          generalClassMsg.type === 'ok' ? 'text-[#0B4F35]' : 'text-red-600'
+                        }`}
+                      >
+                        {generalClassMsg.text}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {/* Subject Selector */}

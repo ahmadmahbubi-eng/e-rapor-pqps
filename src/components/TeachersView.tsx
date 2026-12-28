@@ -1,14 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
-import {
-  downloadAssignmentTemplateXlsx,
-  downloadTeacherTemplateXlsx,
-} from '../lib/excelTemplates.ts';
-import {
-  exportTeachersToExcel,
-  parseExcelForImport,
-  type ParsedExcelImportResult,
-} from '../lib/excelUtils.ts';
+import type { ParsedExcelImportResult } from '../lib/excelUtils.ts';
 import type {
   AcademicYearDTO,
   BulkDeletePreviewDTO,
@@ -603,6 +595,7 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
     if (!importKind) return;
     try {
       setImportFile(file);
+      const { parseExcelForImport } = await import('../lib/excelUtils.ts');
       const parsed = await parseExcelForImport(file, importKind);
       setParsedExcel(parsed);
       setColMap(parsed.suggestedMapping);
@@ -936,7 +929,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => downloadTeacherTemplateXlsx()}
+              onClick={async () => {
+                const { downloadTeacherTemplateXlsx } = await import('../lib/excelTemplates.ts');
+                await downloadTeacherTemplateXlsx();
+              }}
               className="h-9 px-3 rounded-lg border border-[#CBD5D0] text-xs font-semibold text-[#111815] hover:bg-[#F6F8F7] flex items-center gap-1.5"
             >
               <FileSpreadsheet className="w-3.5 h-3.5 text-[#B88B22]" />
@@ -944,7 +940,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => downloadAssignmentTemplateXlsx()}
+              onClick={async () => {
+                const { downloadAssignmentTemplateXlsx } = await import('../lib/excelTemplates.ts');
+                await downloadAssignmentTemplateXlsx();
+              }}
               className="h-9 px-3 rounded-lg border border-[#CBD5D0] text-xs font-semibold text-[#111815] hover:bg-[#F6F8F7] flex items-center gap-1.5"
             >
               <FileSpreadsheet className="w-3.5 h-3.5 text-[#0B4F35]" />
@@ -952,7 +951,10 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => exportTeachersToExcel(filteredTeachers)}
+              onClick={async () => {
+                const { exportTeachersToExcel } = await import('../lib/excelUtils.ts');
+                exportTeachersToExcel(filteredTeachers);
+              }}
               className="h-9 px-3 rounded-lg border border-[#CBD5D0] text-xs font-semibold text-[#55665F] hover:bg-[#F6F8F7] flex items-center gap-1.5"
             >
               <Download className="w-3.5 h-3.5" />
@@ -1644,11 +1646,11 @@ export const TeachersView: React.FC<TeachersViewProps> = ({
                   </p>
                   <button
                     type="button"
-                    onClick={() =>
-                      importKind === 'teachers'
-                        ? downloadTeacherTemplateXlsx()
-                        : downloadAssignmentTemplateXlsx()
-                    }
+                    onClick={async () => {
+                      const tpl = await import('../lib/excelTemplates.ts');
+                      if (importKind === 'teachers') await tpl.downloadTeacherTemplateXlsx();
+                      else await tpl.downloadAssignmentTemplateXlsx();
+                    }}
                     className="text-xs font-semibold text-[#0B4F35] hover:underline inline-flex items-center gap-1"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   apiRequest,
   ApiError,
@@ -20,10 +20,16 @@ import type {
   UserSession,
 } from './shared/types.ts';
 import { LoginView } from './components/LoginView.tsx';
-import { DashboardView } from './components/DashboardView.tsx';
-import { GradeInputView } from './components/GradeInputView.tsx';
-import { PWAInstallModal } from './components/PWAInstallModal.tsx';
 
+const DashboardView = lazy(() =>
+  import('./components/DashboardView.tsx').then((m) => ({ default: m.DashboardView }))
+);
+const GradeInputView = lazy(() =>
+  import('./components/GradeInputView.tsx').then((m) => ({ default: m.GradeInputView }))
+);
+const PWAInstallModal = lazy(() =>
+  import('./components/PWAInstallModal.tsx').then((m) => ({ default: m.PWAInstallModal }))
+);
 const StudentsView = lazy(() =>
   import('./components/StudentsView.tsx').then((m) => ({ default: m.StudentsView }))
 );
@@ -106,8 +112,24 @@ function pickInitialRole(roles: RoleType[]): RoleType {
   return roles[0] || 'teacher';
 }
 
+const BOOTSTRAP_BRAND_CACHE_KEY = 'pqps_bootstrap_brand_v1';
+
+function readCachedBootstrap(): BootstrapInfo | null {
+  try {
+    const raw = localStorage.getItem(BOOTSTRAP_BRAND_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as BootstrapInfo;
+    if (parsed && typeof parsed === 'object' && parsed.settings) {
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
 export default function App() {
-  const [bootstrap, setBootstrap] = useState<BootstrapInfo | null>(null);
+  const [bootstrap, setBootstrap] = useState<BootstrapInfo | null>(() => readCachedBootstrap());
   const [session, setSession] = useState<UserSession | null>(null);
   const [activeRole, setActiveRole] = useState<RoleType>('teacher');
   const [activeMenu, setActiveMenu] = useState<MenuId>('dashboard');
@@ -116,6 +138,11 @@ export default function App() {
   const [selectedSemesterId, setSelectedSemesterId] = useState<number>(0);
   const [dashboardData, setDashboardData] = useState<DashboardDataDTO | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
+
+  // Refs to prevent redundant background fetches when user is on another tab
+  const activeMenuRef = useRef<MenuId>(activeMenu);
+  activeMenuRef.current = activeMenu;
+  const dashboardStaleRef = useRef<boolean>(false);
 
   // Navigation deep-link params
   const [gradeTargetStudentId, setGradeTargetStudentId] = useState<number | null>(null);
@@ -153,15 +180,34 @@ export default function App() {
     fetch('/api/public/bootstrap')
       .then((r) => r.json())
       .then((data: BootstrapInfo) => {
-        if (active) setBootstrap(data);
+        if (!active) return;
+        setBootstrap(data);
+        if (data?.connected && data?.settings) {
+          try {
+            localStorage.setItem(
+              BOOTSTRAP_BRAND_CACHE_KEY,
+              JSON.stringify({
+                connected: true,
+                hasAdmin: data.hasAdmin,
+                settings: data.settings,
+              })
+            );
+          } catch {
+            // ignore storage errors
+          }
+        }
       })
       .catch(() => {
         if (active) {
-          setBootstrap({
-            connected: false,
-            hasAdmin: true,
-            error: 'Tidak dapat terhubung ke server E-RAPOR PQPS.',
-          });
+          setBootstrap((prev) =>
+            prev
+              ? { ...prev, connected: false, error: 'Tidak dapat terhubung ke server E-RAPOR PQPS.' }
+              : {
+                  connected: false,
+                  hasAdmin: true,
+                  error: 'Tidak dapat terhubung ke server E-RAPOR PQPS.',
+                }
+          );
         }
       });
 
@@ -224,13 +270,21 @@ export default function App() {
     }
   }, []);
 
-  // Role-scoped Realtime sync
+  // Role-scoped Realtime sync — lightweight on mobile (never refetches inactive views!)
   useRealtimeSync(Boolean(session), activeRole, (evt) => {
-    setRealtimeTick((t) => t + 1);
+    const isPoll = evt.type === 'sync:poll';
+    if (!isPoll) {
+      setRealtimeTick((t) => t + 1);
+    }
     if (evt.type === 'settings:updated' || evt.type === 'data:changed') {
       loadContext();
     }
-    loadDashboard(selectedSemesterId);
+    if (activeMenuRef.current === 'dashboard') {
+      dashboardStaleRef.current = false;
+      loadDashboard(selectedSemesterId);
+    } else {
+      dashboardStaleRef.current = true;
+    }
   });
 
   // Load context & dashboard after login (even when selectedSemesterId === 0 on empty DB!)
@@ -241,8 +295,22 @@ export default function App() {
 
   useEffect(() => {
     if (!session) return;
-    loadDashboard(selectedSemesterId);
+    if (activeMenuRef.current === 'dashboard') {
+      dashboardStaleRef.current = false;
+      loadDashboard(selectedSemesterId);
+    } else {
+      dashboardStaleRef.current = true;
+    }
   }, [session?.profileId, activeRole, selectedSemesterId, loadDashboard]);
+
+  // Refresh dashboard lazily only when navigating back to it after changes
+  useEffect(() => {
+    if (!session) return;
+    if (activeMenu === 'dashboard' && dashboardStaleRef.current) {
+      dashboardStaleRef.current = false;
+      loadDashboard(selectedSemesterId);
+    }
+  }, [activeMenu, session, selectedSemesterId, loadDashboard]);
 
   const handleAuthenticated = (token: string, userSession: UserSession) => {
     const initialRole: RoleType = pickInitialRole(userSession.roles);
@@ -365,9 +433,19 @@ export default function App() {
 
   const handleDataMutated = useCallback(() => {
     loadContext();
-    loadDashboard(selectedSemesterId);
+    if (activeMenuRef.current === 'dashboard') {
+      dashboardStaleRef.current = false;
+      loadDashboard(selectedSemesterId);
+    } else {
+      dashboardStaleRef.current = true;
+    }
     setRealtimeTick((t) => t + 1);
   }, [loadContext, loadDashboard, selectedSemesterId]);
+
+  // Lightweight handler for frequent grade saves: mark dashboard stale without triggering 3 redundant API calls while teacher is still typing!
+  const handleGradeMutated = useCallback(() => {
+    dashboardStaleRef.current = true;
+  }, []);
 
   const selectedSemester = useMemo(
     () => context?.semesters.find((s) => s.id === selectedSemesterId) || null,
@@ -425,10 +503,15 @@ export default function App() {
       <>
         <LoginView
           bootstrap={bootstrap}
+          isInstalled={isInstalled}
           onAuthenticated={handleAuthenticated}
-          onOpenInstallGuide={() => setPwaModalOpen(true)}
+          onInstallApp={handleSmartInstall}
         />
-        <PWAInstallModal open={pwaModalOpen} onClose={() => setPwaModalOpen(false)} />
+        {pwaModalOpen && (
+          <Suspense fallback={null}>
+            <PWAInstallModal open={pwaModalOpen} onClose={() => setPwaModalOpen(false)} />
+          </Suspense>
+        )}
       </>
     );
   }
@@ -536,8 +619,8 @@ export default function App() {
 
       {/* Main Content Wrapper */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        {/* Top Header */}
-        <header className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b border-[#E2E8E5] px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3 no-print">
+        {/* Top Header — solid bg on mobile to avoid GPU backdrop-blur scroll jank on low-end phones */}
+        <header className="sticky top-0 z-20 bg-white lg:bg-white/95 lg:backdrop-blur border-b border-[#E2E8E5] px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3 no-print">
           <div className="flex items-center gap-3 min-w-0">
             <img
               src={logoUrl}
@@ -615,36 +698,6 @@ export default function App() {
 
         {/* Active View Area */}
         <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-8 max-w-7xl w-full mx-auto">
-          {activeMenu === 'dashboard' && (
-            <DashboardView
-              data={dashboardData}
-              loading={dashboardLoading}
-              activeRole={activeRole}
-              isHomeroom={currentIsHomeroom}
-              userName={session.fullName}
-              isInstalled={isInstalled}
-              onInstallApp={handleSmartInstall}
-              onNavigate={handleNavigate}
-            />
-          )}
-
-          {activeMenu === 'grades' && context && (
-            <GradeInputView
-              session={session}
-              activeRole={activeRole}
-              selectedSemester={selectedSemester}
-              classes={context.classes}
-              subjects={context.subjects}
-              gradeCategories={context.gradeCategories}
-              competencyTemplates={context.competencyTemplates}
-              isOnline={isOnline}
-              initialStudentId={gradeTargetStudentId}
-              initialFilterMissing={gradeFilterMissing}
-              realtimeTick={realtimeTick}
-              onDataMutated={handleDataMutated}
-            />
-          )}
-
           <Suspense
             fallback={
               <div className="py-16 flex items-center justify-center">
@@ -655,6 +708,35 @@ export default function App() {
               </div>
             }
           >
+            {activeMenu === 'dashboard' && (
+              <DashboardView
+                data={dashboardData}
+                loading={dashboardLoading}
+                activeRole={activeRole}
+                isHomeroom={currentIsHomeroom}
+                userName={session.fullName}
+                isInstalled={isInstalled}
+                onInstallApp={handleSmartInstall}
+                onNavigate={handleNavigate}
+              />
+            )}
+
+            {activeMenu === 'grades' && context && (
+              <GradeInputView
+                session={session}
+                activeRole={activeRole}
+                selectedSemester={selectedSemester}
+                classes={context.classes}
+                subjects={context.subjects}
+                gradeCategories={context.gradeCategories}
+                competencyTemplates={context.competencyTemplates}
+                isOnline={isOnline}
+                initialStudentId={gradeTargetStudentId}
+                initialFilterMissing={gradeFilterMissing}
+                realtimeTick={realtimeTick}
+                onDataMutated={handleGradeMutated}
+              />
+            )}
             {activeMenu === 'students' && currentIsAdmin && context && (
               <StudentsView
                 classes={context.classes}
@@ -969,7 +1051,11 @@ export default function App() {
         </div>
       )}
 
-      <PWAInstallModal open={pwaModalOpen} onClose={() => setPwaModalOpen(false)} />
+      {pwaModalOpen && (
+        <Suspense fallback={null}>
+          <PWAInstallModal open={pwaModalOpen} onClose={() => setPwaModalOpen(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

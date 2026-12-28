@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js';
+import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
 import { apiRequest } from './api.ts';
 import type { RoleType } from '../shared/types.ts';
 
@@ -177,7 +177,7 @@ export function useRealtimeSync(
         if (document.visibilityState === 'visible' && navigator.onLine) {
           triggerDebouncedEvent('sync:poll', {});
         }
-      }, 25000);
+      }, 90000);
     };
 
     const connectWebSocket = () => {
@@ -208,8 +208,8 @@ export function useRealtimeSync(
       }
     };
 
-    apiRequest<RealtimeConfig>('/realtime-config')
-      .then((cfg) => {
+    apiRequest<RealtimeConfig>('/realtime/config')
+      .then(async (cfg) => {
         if (closed) return;
         const channelsToJoin =
           Array.isArray(cfg?.channels) && cfg.channels.length > 0
@@ -219,6 +219,8 @@ export function useRealtimeSync(
             : ['erapor-pqps-sync'];
 
         if (cfg?.mode === 'supabase' && cfg.supabaseUrl && cfg.supabaseAnonKey) {
+          const { createClient } = await import('@supabase/supabase-js');
+          if (closed) return;
           supabaseClient = createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
             auth: { persistSession: false, autoRefreshToken: false },
           });

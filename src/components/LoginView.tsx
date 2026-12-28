@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
-import { usePWAInstall } from '../lib/usePWAInstall.ts';
 import type { PublicTeacherPickerItem, UserSession } from '../shared/types.ts';
 import { APP_VERSION } from '../shared/academic.ts';
 import {
@@ -39,16 +38,18 @@ interface LoginViewProps {
       logoUrl: string;
     };
   } | null;
+  isInstalled?: boolean;
   onAuthenticated: (token: string, session: UserSession) => void;
-  onOpenInstallGuide: () => void;
+  onInstallApp: () => void;
 }
 
 type PortalMode = 'teacher' | 'admin';
 
 export const LoginView: React.FC<LoginViewProps> = ({
   bootstrap,
+  isInstalled = false,
   onAuthenticated,
-  onOpenInstallGuide,
+  onInstallApp,
 }) => {
   const [mode, setMode] = useState<PortalMode>('teacher');
   const [teachers, setTeachers] = useState<PublicTeacherPickerItem[]>([]);
@@ -79,8 +80,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-
-  const { canPrompt, isInstalled, promptInstall } = usePWAInstall();
 
   const needsSetup = bootstrap !== null && bootstrap.connected && !bootstrap.hasAdmin;
 
@@ -164,12 +163,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
   };
 
-  const handleInstallClick = async () => {
-    if (canPrompt) {
-      const ok = await promptInstall();
-      if (ok) return;
-    }
-    onOpenInstallGuide();
+  const handleInstallClick = () => {
+    onInstallApp();
   };
 
   const handleSanitizeNumericPin = (raw: string) => raw.replace(/\D/g, '').slice(0, 6);

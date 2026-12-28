@@ -307,6 +307,7 @@ export interface StudentDTO {
   currentClassId: number | null;
   currentClassName?: string | null;
   pesantrenClass: string;
+  generalClass?: string;
   parentName: string;
   parentWhatsapp: string;
   address: string;
@@ -443,6 +444,7 @@ export interface ReportCardSummaryDTO {
   className: string;
   genderGroup: 'L' | 'P';
   pesantrenClass: string;
+  generalClass?: string;
   semesterId: number;
   status: ReportStatus;
   averageScore: number | null;

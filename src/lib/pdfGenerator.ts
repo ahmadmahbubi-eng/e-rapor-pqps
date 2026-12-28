@@ -222,9 +222,11 @@ function drawSingleReportPage(
   doc.setTextColor(17, 24, 21);
 
   const leftLabelX = marginX;
-  const leftValX = marginX + 27;
+  const leftColonX = marginX + 27;
+  const leftValX = marginX + 30;
   const rightLabelX = marginX + 114;
-  const rightValX = marginX + 141;
+  const rightColonX = marginX + 141;
+  const rightValX = marginX + 144;
 
   const srf = report.settings.studentReportFields || {
     showNis: true,
@@ -236,25 +238,28 @@ function drawSingleReportPage(
   const studentNis = getStudentNis(report.student) || '-';
 
   const leftRows: Array<[string, string, 'name' | 'addr' | 'normal']> = [
-    ['Nama Santri', `: ${report.student.fullName.toUpperCase()}`, 'name'],
+    ['Nama Santri', report.student.fullName.toUpperCase(), 'name'],
   ];
   if (showNis) {
-    leftRows.push(['NIS', `: ${studentNis}`, 'normal']);
+    leftRows.push(['NIS', studentNis, 'normal']);
   }
-  leftRows.push(['Nama Pesantren', `: ${report.settings.institutionName}`, 'normal']);
+  leftRows.push(['Nama Pesantren', report.settings.institutionName, 'normal']);
   if (srf.showAddress) {
-    leftRows.push(['Alamat Pesantren', `: ${report.settings.address}`, 'addr']);
+    leftRows.push(['Alamat Pesantren', report.settings.address, 'addr']);
   }
 
   const rightRows: Array<[string, string]> = [];
   if (srf.showPesantrenClass) {
-    rightRows.push(['Kelas Pesantren', `: ${report.student.pesantrenClass || report.classInfo.pesantrenLevel}`]);
+    rightRows.push([
+      'Kelas Pesantren',
+      report.student.pesantrenClass || report.classInfo.pesantrenLevel,
+    ]);
   }
   if (srf.showClass) {
-    rightRows.push(['Kelas', `: ${report.classInfo.name}`]);
+    rightRows.push(['Kelas Umum', report.student.generalClass?.trim() || '-']);
   }
-  rightRows.push(['Semester', `: ${report.semester.name}`]);
-  rightRows.push(['Tahun Pelajaran', `: ${report.academicYear.name}`]);
+  rightRows.push(['Semester', report.semester.name]);
+  rightRows.push(['Tahun Pelajaran', report.academicYear.name]);
 
   let leftY = y;
   let rightY = y;
@@ -267,27 +272,28 @@ function drawSingleReportPage(
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8.4);
       doc.text(lbl, leftLabelX, leftY);
+      doc.text(':', leftColonX, leftY);
 
       if (kind === 'name') {
         doc.setFont('helvetica', 'bold');
         let nameSize = 8.4;
         doc.setFontSize(nameSize);
-        let wrappedName = doc.splitTextToSize(val, 84);
+        let wrappedName = doc.splitTextToSize(val, 81);
         while (wrappedName.length > 2 && nameSize > 7.5) {
           nameSize -= 0.3;
           doc.setFontSize(nameSize);
-          wrappedName = doc.splitTextToSize(val, 84);
+          wrappedName = doc.splitTextToSize(val, 81);
         }
         doc.text(wrappedName, leftValX, leftY);
         leftY += Math.max(baseRowStep, wrappedName.length * 3.6 + 0.8);
       } else if (kind === 'addr') {
         doc.setFont('helvetica', 'normal');
-        const wrappedAddr = doc.splitTextToSize(val, 84).slice(0, 2);
+        const wrappedAddr = doc.splitTextToSize(val, 81).slice(0, 2);
         doc.text(wrappedAddr, leftValX, leftY);
         leftY += Math.max(baseRowStep, wrappedAddr.length * 3.5 + 0.8);
       } else {
         doc.setFont('helvetica', 'normal');
-        drawFittedSingleLine(doc, val, leftValX, leftY, 84, 8.4, 7.5, 'left');
+        drawFittedSingleLine(doc, val, leftValX, leftY, 81, 8.4, 7.5, 'left');
         leftY += baseRowStep;
       }
     }
@@ -296,7 +302,17 @@ function drawSingleReportPage(
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8.4);
       doc.text(rightRows[i][0], rightLabelX, rightY);
-      drawFittedSingleLine(doc, rightRows[i][1], rightValX, rightY, Math.max(36, contentWidth - 141), 8.4, 7.5, 'left');
+      doc.text(':', rightColonX, rightY);
+      drawFittedSingleLine(
+        doc,
+        rightRows[i][1],
+        rightValX,
+        rightY,
+        Math.max(33, contentWidth - 144),
+        8.4,
+        7.5,
+        'left'
+      );
       rightY += baseRowStep;
     }
   }

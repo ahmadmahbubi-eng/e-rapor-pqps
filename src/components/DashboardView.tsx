@@ -1,9 +1,4 @@
 import React, { useState } from 'react';
-import {
-  downloadAssignmentTemplateXlsx,
-  downloadStudentTemplateXlsx,
-  downloadTeacherTemplateXlsx,
-} from '../lib/excelTemplates.ts';
 import type { DashboardDataDTO, RoleType } from '../shared/types.ts';
 import {
   AlertTriangle,
@@ -59,9 +54,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const handleDownloadTemplate = async (kind: 'students' | 'teachers' | 'assignments') => {
     setDownloadingTpl(kind);
     try {
-      if (kind === 'students') await downloadStudentTemplateXlsx();
-      else if (kind === 'teachers') await downloadTeacherTemplateXlsx();
-      else await downloadAssignmentTemplateXlsx();
+      const tpl = await import('../lib/excelTemplates.ts');
+      if (kind === 'students') await tpl.downloadStudentTemplateXlsx();
+      else if (kind === 'teachers') await tpl.downloadTeacherTemplateXlsx();
+      else await tpl.downloadAssignmentTemplateXlsx();
     } finally {
       setDownloadingTpl(null);
     }

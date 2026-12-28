@@ -29,7 +29,12 @@ import {
   DEFAULT_SUBJECTS_PQPS,
 } from '../shared/academic.ts';
 import { auditLogs } from '../db/schema.ts';
-import { getSettingMeta, hashPassword, setSettingMeta } from './auth.ts';
+import {
+  ensureSuperAdminMigration,
+  getSettingMeta,
+  hashPassword,
+  setSettingMeta,
+} from './auth.ts';
 
 export const OFFICIAL_ADMIN_DEFAULTS = {
   fullName: 'Administrator PQPS',
@@ -96,10 +101,32 @@ async function ensureAdditiveV130Schema() {
         sql`CREATE INDEX IF NOT EXISTS idx_system_backups_created_at ON system_backups (created_at DESC)`
       );
     }
+
+    const genColCheck = await db.execute(sql`
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'students' AND column_name = 'general_class'
+      LIMIT 1
+    `);
+    if (genColCheck.rows.length === 0) {
+      await db.execute(
+        sql`ALTER TABLE students ADD COLUMN IF NOT EXISTS general_class TEXT DEFAULT ''`
+      );
+    }
+
+    const enrGenColCheck = await db.execute(sql`
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'student_enrollments' AND column_name = 'general_class'
+      LIMIT 1
+    `);
+    if (enrGenColCheck.rows.length === 0) {
+      await db.execute(
+        sql`ALTER TABLE student_enrollments ADD COLUMN IF NOT EXISTS general_class TEXT DEFAULT ''`
+      );
+    }
   } catch (err) {
     // Jika user DB aplikasi tidak memiliki hak DDL (mis. role terbatas), migrasi dijalankan via SQL Editor / Drizzle push
     console.warn(
-      'Catatan skema v1.3.0 (non-fatal): jalankan supabase/migrations/003_v1_3_0_neon_upgrade.sql bila kolom/tabel baru belum ada.',
+      'Catatan skema (non-fatal): jalankan supabase/migrations/003_v1_3_0_neon_upgrade.sql dan 004_v1_3_2_tahsin_and_predikat.sql bila kolom/tabel baru belum ada.',
       err instanceof Error ? err.message : ''
     );
   }
@@ -247,6 +274,7 @@ export async function ensureGradeCategoriesCleanAndAligned() {
 
 async function runCoreSetup() {
   await ensureAdditiveV130Schema();
+  await ensureSuperAdminMigration();
 
   // 1. Default settings lembaga
   const existingSettings = await db.select().from(settings).limit(1);

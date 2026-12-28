@@ -1,6 +1,10 @@
 import type { Server } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { deriveChannelSignature } from './auth.ts';
+import {
+  deriveChannelSignature,
+  invalidateSessionCache,
+  invalidateSettingsCache,
+} from './auth.ts';
 import type { RoleType, UserSession } from '../shared/types.ts';
 
 export interface RealtimeEvent {
@@ -190,6 +194,12 @@ export async function broadcastEvent(
   type: RealtimeEvent['type'],
   payload?: Record<string, unknown>
 ): Promise<void> {
+  if (type === 'data:changed') {
+    invalidateSessionCache();
+    invalidateSettingsCache();
+  } else if (type === 'settings:updated') {
+    invalidateSettingsCache();
+  }
   const timestamp = new Date().toISOString();
 
   // 1. Local WebSocket broadcast (when running persistent Node server)

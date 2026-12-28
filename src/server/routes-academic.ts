@@ -112,9 +112,6 @@ academicRouter.get('/grades', requireAuth, async (req: AuthRequest, res) => {
       .from(grades)
       .where(and(...conditions));
 
-    const profs = await db.select({ id: profiles.id, fullName: profiles.fullName }).from(profiles);
-    const profMap = new Map(profs.map((p) => [p.id, p.fullName]));
-
     // Enforce teacher/homeroom scoping on reads
     const session = req.session!;
     const scoped = rows.filter((g) => {
@@ -124,6 +121,18 @@ academicRouter.get('/grades', requireAuth, async (req: AuthRequest, res) => {
         (a) => a.classId === g.classId && a.subjectId === g.subjectId
       );
     });
+
+    const updaterIds = Array.from(
+      new Set(scoped.map((g) => g.updatedById).filter((id): id is number => Boolean(id)))
+    );
+    const profs =
+      updaterIds.length > 0
+        ? await db
+            .select({ id: profiles.id, fullName: profiles.fullName })
+            .from(profiles)
+            .where(inArray(profiles.id, updaterIds))
+        : [];
+    const profMap = new Map(profs.map((p) => [p.id, p.fullName]));
 
     res.json(
       scoped.map((g) => ({
@@ -174,33 +183,14 @@ academicRouter.post('/grades', requireAuth, async (req: AuthRequest, res) => {
       }
     }
 
-    const sem = (await db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1))[0];
-    if (!sem) return res.status(404).json({ error: 'Semester tidak ditemukan.' });
-    if (!sem.isGradingOpen && !isAdminLikeRole(req.activeRole)) {
-      return res.status(403).json({ error: 'Periode pengisian nilai untuk semester ini sudah ditutup.' });
-    }
-    if (!isAdminLikeRole(req.activeRole)) {
-      const classMemberIds = await getClassMemberIds(classId, sem.academicYearId);
-      if (!classMemberIds.has(studentId)) {
-        return res.status(403).json({ error: 'Santri tersebut bukan anggota kelas yang dipilih.' });
-      }
-    }
-
-    const rc = (
-      await db
-        .select()
+    const [semRows, rcRows, existingRows, cats, tpls, subjRow] = await Promise.all([
+      db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1),
+      db
+        .select({ isLocked: reportCards.isLocked, finalizedAt: reportCards.finalizedAt })
         .from(reportCards)
         .where(and(eq(reportCards.studentId, studentId), eq(reportCards.semesterId, semesterId)))
-        .limit(1)
-    )[0];
-    if (rc?.isLocked && !isAdminLikeRole(req.activeRole)) {
-      return res.status(403).json({
-        error: 'Rapor santri ini sudah difinalisasi dan dikunci. Hubungi Admin untuk membuka kunci.',
-      });
-    }
-
-    const existing = (
-      await db
+        .limit(1),
+      db
         .select()
         .from(grades)
         .where(
@@ -210,9 +200,26 @@ academicRouter.post('/grades', requireAuth, async (req: AuthRequest, res) => {
             eq(grades.semesterId, semesterId)
           )
         )
-        .limit(1)
-    )[0];
+        .limit(1),
+      db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
+      db.select().from(competencyTemplates),
+      db.select({ id: subjects.id, name: subjects.name }).from(subjects).where(eq(subjects.id, subjectId)).limit(1),
+    ]);
 
+    const sem = semRows[0];
+    if (!sem) return res.status(404).json({ error: 'Semester tidak ditemukan.' });
+    if (!sem.isGradingOpen && !isAdminLikeRole(req.activeRole)) {
+      return res.status(403).json({ error: 'Periode pengisian nilai untuk semester ini sudah ditutup.' });
+    }
+
+    const rc = rcRows[0];
+    if (rc?.isLocked && !isAdminLikeRole(req.activeRole)) {
+      return res.status(403).json({
+        error: 'Rapor santri ini sudah difinalisasi dan dikunci. Hubungi Admin untuk membuka kunci.',
+      });
+    }
+
+    const existing = existingRows[0];
     if (existing?.isLocked && !isAdminLikeRole(req.activeRole)) {
       return res.status(403).json({ error: 'Nilai ini telah dikunci.' });
     }
@@ -231,11 +238,27 @@ academicRouter.post('/grades', requireAuth, async (req: AuthRequest, res) => {
       });
     }
 
-    const [cats, tpls, subjRow] = await Promise.all([
-      db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
-      db.select().from(competencyTemplates),
-      db.select().from(subjects).where(eq(subjects.id, subjectId)).limit(1),
+    const [classMemberCheck, enrollmentRows] = await Promise.all([
+      !isAdminLikeRole(req.activeRole)
+        ? getClassMemberIds(classId, sem.academicYearId)
+        : Promise.resolve(null),
+      db
+        .select({ id: studentEnrollments.id })
+        .from(studentEnrollments)
+        .where(
+          and(
+            eq(studentEnrollments.studentId, studentId),
+            eq(studentEnrollments.academicYearId, sem.academicYearId)
+          )
+        )
+        .limit(1),
     ]);
+
+    if (classMemberCheck && !classMemberCheck.has(studentId)) {
+      return res.status(403).json({ error: 'Santri tersebut bukan anggota kelas yang dipilih.' });
+    }
+
+    const enrollment = enrollmentRows[0];
 
     const finalScore = isNotApplicable || rawScore === null ? null : Math.round(rawScore);
     const autoGen = generateCompetencyText(
@@ -264,19 +287,6 @@ academicRouter.post('/grades', requireAuth, async (req: AuthRequest, res) => {
       : competencyMethod === 'auto'
       ? autoGen.text
       : String(b.competencyText || '').trim() || existing?.competencyText || autoGen.text;
-
-    const enrollment = (
-      await db
-        .select()
-        .from(studentEnrollments)
-        .where(
-          and(
-            eq(studentEnrollments.studentId, studentId),
-            eq(studentEnrollments.academicYearId, sem.academicYearId)
-          )
-        )
-        .limit(1)
-    )[0];
 
     const nextVersion = existing ? existing.version + 1 : 1;
 
@@ -1263,7 +1273,7 @@ academicRouter.get('/reports', requireAuth, async (req: AuthRequest, res) => {
     for (const cls of targetClasses) {
       const classStudents = await getClassStudentsForYear(cls.id, sem.academicYearId);
       const classSubjs = await getClassSubjectsOrdered(cls.id);
-      for (const { student, pesantrenClass } of classStudents) {
+      for (const { student, pesantrenClass, generalClass } of classStudents) {
         if (genderFilter === 'L' || genderFilter === 'P') {
           if ((student.gender || 'L') !== genderFilter) continue;
         }
@@ -1296,6 +1306,7 @@ academicRouter.get('/reports', requireAuth, async (req: AuthRequest, res) => {
           className: cls.name,
           genderGroup: (cls.genderGroup === 'P' ? 'P' : 'L') as 'L' | 'P',
           pesantrenClass: pesantrenClass || cls.pesantrenLevel || 'IV (Empat)',
+          generalClass: generalClass || student.generalClass || '',
           semesterId,
           status,
           averageScore: rc?.averageScore ?? rk?.averageScore ?? null,

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'erapor-pqps-v1.3.2-b';
+const CACHE_NAME = 'erapor-pqps-v1.3.2-d';
 const APP_SHELL = [
   '/',
   '/manifest.webmanifest',
@@ -63,7 +63,24 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static assets: stale-while-revalidate for fast low-end mobile loads + automatic updates
+  // Hashed Vite assets (/assets/*): cache-first (immutable content hash) for instant mobile loads
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((res) => {
+          if (res.ok && res.type === 'basic') {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => undefined);
+          }
+          return res;
+        });
+      })
+    );
+    return;
+  }
+
+  // Other static files (icons, manifest): stale-while-revalidate
   event.respondWith(
     caches.match(req).then((cached) => {
       const networkFetch = fetch(req)

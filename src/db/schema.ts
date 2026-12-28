@@ -211,6 +211,7 @@ export const students = pgTable(
       onDelete: 'set null',
     }),
     pesantrenClass: text('pesantren_class').default('IV (Empat)'),
+    generalClass: text('general_class').default(''),
     parentName: text('parent_name').default(''),
     parentWhatsapp: text('parent_whatsapp').default(''),
     address: text('address').default(''),
@@ -245,6 +246,7 @@ export const studentEnrollments = pgTable(
       .references(() => academicYears.id, { onDelete: 'cascade' })
       .notNull(),
     pesantrenClass: text('pesantren_class').default('IV (Empat)'),
+    generalClass: text('general_class').default(''),
     status: text('status').default('active').notNull(), // 'active' | 'promoted' | 'retained' | 'graduated'
     isDemo: boolean('is_demo').default(false).notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),

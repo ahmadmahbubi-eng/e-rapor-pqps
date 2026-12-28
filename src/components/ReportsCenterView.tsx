@@ -1,21 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
-import {
-  exportPromotionsToExcel,
-  exportRankingsToExcel,
-  exportReportsRecapToExcel,
-} from '../lib/excelUtils.ts';
-import { downloadBatchReportsPDF, downloadSingleReportPDF } from '../lib/pdfGenerator.ts';
-import {
-  downloadReportWordBulkCombined,
-  downloadReportWordBulkZip,
-  downloadReportWordSingle,
-} from '../lib/wordReportGenerator.ts';
-import {
-  downloadReportExcelBulkWorkbook,
-  downloadReportExcelBulkZip,
-  downloadReportExcelSingle,
-} from '../lib/excelReportGenerator.ts';
 import { formatDecimalID, getStudentNis } from '../shared/academic.ts';
 import type {
   AcademicYearDTO,
@@ -130,6 +114,10 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
   const [notesDraft, setNotesDraft] = useState<Record<number, string>>({});
   const [dirtyNoteIds, setDirtyNoteIds] = useState<Set<number>>(new Set());
   const dirtyNoteIdsRef = useRef<Set<number>>(new Set());
+  const [generalClassDraft, setGeneralClassDraft] = useState<Record<number, string>>({});
+  const [dirtyGeneralClassIds, setDirtyGeneralClassIds] = useState<Set<number>>(new Set());
+  const dirtyGeneralClassIdsRef = useRef<Set<number>>(new Set());
+  const [savingGeneralClassId, setSavingGeneralClassId] = useState<number | null>(null);
   const dirtyRankingIdsRef = useRef<Set<number>>(new Set());
   const dirtyPromotionIdsRef = useRef<Set<number>>(new Set());
   const lastContextKeyRef = useRef<string>('');
@@ -247,9 +235,11 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
     if (!effectiveSemester || !selectedClassId) {
       lastContextKeyRef.current = '';
       dirtyNoteIdsRef.current.clear();
+      dirtyGeneralClassIdsRef.current.clear();
       dirtyRankingIdsRef.current.clear();
       dirtyPromotionIdsRef.current.clear();
       setDirtyNoteIds(new Set());
+      setDirtyGeneralClassIds(new Set());
       setReports([]);
       setRankings([]);
       setPromotions([]);
@@ -260,9 +250,11 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
     if (!isSameContext) {
       lastContextKeyRef.current = ctxKey;
       dirtyNoteIdsRef.current.clear();
+      dirtyGeneralClassIdsRef.current.clear();
       dirtyRankingIdsRef.current.clear();
       dirtyPromotionIdsRef.current.clear();
       setDirtyNoteIds(new Set());
+      setDirtyGeneralClassIds(new Set());
     }
     if (!isBackgroundRefresh || !isSameContext) {
       setLoading(true);
@@ -289,6 +281,23 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
           }
         }
         return nextNotes;
+      });
+
+      // Preserve unsaved Kelas Umum inputs during realtime sync / polling!
+      setGeneralClassDraft((prev) => {
+        const nextGC: Record<number, string> = {};
+        for (const r of repList) {
+          if (
+            isSameContext &&
+            dirtyGeneralClassIdsRef.current.has(r.studentId) &&
+            prev[r.studentId] !== undefined
+          ) {
+            nextGC[r.studentId] = prev[r.studentId];
+          } else {
+            nextGC[r.studentId] = r.generalClass || '';
+          }
+        }
+        return nextGC;
       });
 
       if (canManage && selectedClassId) {
@@ -369,12 +378,15 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
         `/reports/student/${studentId}?semesterId=${effectiveSemester.id}`
       );
       if (format === 'pdf') {
+        const { downloadSingleReportPDF } = await import('../lib/pdfGenerator.ts');
         await downloadSingleReportPDF(res.report);
         showToast('success', 'PDF rapor F4 berhasil diunduh.');
       } else if (format === 'word') {
+        const { downloadReportWordSingle } = await import('../lib/wordReportGenerator.ts');
         await downloadReportWordSingle(res.report);
         showToast('success', 'Rapor Word (.docx) berhasil diunduh.');
       } else {
+        const { downloadReportExcelSingle } = await import('../lib/excelReportGenerator.ts');
         await downloadReportExcelSingle(res.report);
         showToast('success', 'Rapor Excel (.xlsx) siap cetak berhasil diunduh.');
       }
@@ -448,20 +460,25 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
       });
 
       if (format === 'pdf') {
+        const { downloadBatchReportsPDF } = await import('../lib/pdfGenerator.ts');
         await downloadBatchReportsPDF(list, classLabel, genderLabel);
         showToast('success', `${list.length} rapor F4 PDF berhasil digabung dan diunduh.`);
       } else if (format === 'word_combined') {
+        const { downloadReportWordBulkCombined } = await import('../lib/wordReportGenerator.ts');
         await downloadReportWordBulkCombined(list, classLabel, genderLabel);
         showToast('success', `${list.length} rapor Word (.docx) gabungan berhasil diunduh.`);
       } else if (format === 'word_zip') {
+        const { downloadReportWordBulkZip } = await import('../lib/wordReportGenerator.ts');
         await downloadReportWordBulkZip(list, classLabel, genderLabel, (cur, tot) =>
           setExportProgress({ label: 'Membuat ZIP Word (.docx)...', current: cur, total: tot })
         );
         showToast('success', `${list.length} file Word (.docx) berhasil dikemas dalam ZIP.`);
       } else if (format === 'excel_workbook') {
+        const { downloadReportExcelBulkWorkbook } = await import('../lib/excelReportGenerator.ts');
         await downloadReportExcelBulkWorkbook(list, classLabel, genderLabel);
         showToast('success', `${list.length} sheet rapor Excel (.xlsx) berhasil diunduh.`);
       } else if (format === 'excel_zip') {
+        const { downloadReportExcelBulkZip } = await import('../lib/excelReportGenerator.ts');
         await downloadReportExcelBulkZip(list, classLabel, genderLabel, (cur, tot) =>
           setExportProgress({ label: 'Membuat ZIP Excel (.xlsx)...', current: cur, total: tot })
         );
@@ -587,6 +604,38 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
       showToast('success', 'Catatan wali kelas berhasil disimpan.');
     } catch (err) {
       showToast('error', err instanceof ApiError ? err.message : 'Gagal menyimpan catatan.');
+    }
+  };
+
+  const handleSaveGeneralClass = async (studentId: number) => {
+    if (!effectiveSemester) return;
+    setSavingGeneralClassId(studentId);
+    try {
+      const val = (generalClassDraft[studentId] || '').trim();
+      const res = await apiRequest<{ ok: boolean; id: number; generalClass: string }>(
+        `/students/${studentId}/general-class`,
+        {
+          method: 'PUT',
+          body: {
+            generalClass: val,
+            semesterId: effectiveSemester.id,
+          },
+        }
+      );
+      dirtyGeneralClassIdsRef.current.delete(studentId);
+      setDirtyGeneralClassIds(new Set(dirtyGeneralClassIdsRef.current));
+      setGeneralClassDraft((prev) => ({ ...prev, [studentId]: res.generalClass }));
+      setReports((prev) =>
+        prev.map((item) =>
+          item.studentId === studentId ? { ...item, generalClass: res.generalClass } : item
+        )
+      );
+      showToast('success', 'Kelas Umum santri berhasil disimpan.');
+      onDataMutated();
+    } catch (err) {
+      showToast('error', err instanceof ApiError ? err.message : 'Gagal menyimpan Kelas Umum.');
+    } finally {
+      setSavingGeneralClassId(null);
     }
   };
 
@@ -952,9 +1001,10 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
               </select>
               <button
                 type="button"
-                onClick={() =>
-                  exportReportsRecapToExcel(reports, currentClass?.name || 'Rapor_PQPS')
-                }
+                onClick={async () => {
+                  const { exportReportsRecapToExcel } = await import('../lib/excelUtils.ts');
+                  exportReportsRecapToExcel(reports, currentClass?.name || 'Rapor_PQPS');
+                }}
                 className="h-11 px-3.5 rounded-xl border border-[#CBD5D0] bg-white text-xs font-semibold text-[#111815] flex items-center gap-1.5"
               >
                 <FileSpreadsheet className="w-4 h-4 text-[#0B4F35]" />
@@ -1162,7 +1212,10 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => exportRankingsToExcel(rankings, currentClass?.name || 'Ranking')}
+                onClick={async () => {
+                  const { exportRankingsToExcel } = await import('../lib/excelUtils.ts');
+                  exportRankingsToExcel(rankings, currentClass?.name || 'Ranking');
+                }}
                 className="h-10 px-3 rounded-xl border border-[#CBD5D0] bg-white text-xs font-semibold text-[#111815]"
               >
                 Excel
@@ -1329,6 +1382,47 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
                     </span>
                   </div>
 
+                  {/* Manual Kelas Umum input */}
+                  <div className="flex flex-wrap items-center gap-2 bg-white border border-[#E2E8E5] rounded-xl px-3 py-2">
+                    <label className="text-xs font-semibold text-[#111815] whitespace-nowrap">
+                      Kelas Umum:
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      disabled={r.isLocked && !isAdmin}
+                      value={generalClassDraft[r.studentId] ?? ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        dirtyGeneralClassIdsRef.current.add(r.studentId);
+                        setDirtyGeneralClassIds(new Set(dirtyGeneralClassIdsRef.current));
+                        setGeneralClassDraft((prev) => ({ ...prev, [r.studentId]: val }));
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSaveGeneralClass(r.studentId);
+                        }
+                      }}
+                      placeholder="Isi manual, mis: VII SMP / Kelas 5 SD"
+                      className="flex-1 min-w-[170px] h-9 px-3 rounded-lg border border-[#CBD5D0] bg-[#FAFBF9] text-xs text-[#111815] disabled:bg-[#F2F5F3]"
+                    />
+                    <button
+                      type="button"
+                      disabled={(r.isLocked && !isAdmin) || savingGeneralClassId === r.studentId}
+                      onClick={() => handleSaveGeneralClass(r.studentId)}
+                      className="h-9 px-3 rounded-lg border border-[#0B4F35] text-[#0B4F35] bg-[#EBF4F0] hover:bg-[#DCECE5] text-xs font-semibold disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      {savingGeneralClassId === r.studentId ? 'Menyimpan...' : 'Simpan Kelas Umum'}
+                    </button>
+                    {dirtyGeneralClassIds.has(r.studentId) && (
+                      <span className="text-[11px] font-medium text-[#7D5B0B]">
+                        Belum disimpan
+                      </span>
+                    )}
+                  </div>
+
                   {settings.defaultNoteTemplates.length > 0 && !r.isLocked && (
                     <div className="flex flex-wrap gap-1.5">
                       {settings.defaultNoteTemplates.map((tpl, idx) => (
@@ -1463,9 +1557,10 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() =>
-                    exportPromotionsToExcel(promotions, currentClass?.name || 'Kenaikan')
-                  }
+                  onClick={async () => {
+                    const { exportPromotionsToExcel } = await import('../lib/excelUtils.ts');
+                    exportPromotionsToExcel(promotions, currentClass?.name || 'Kenaikan');
+                  }}
                   className="h-10 px-3 rounded-xl border border-[#CBD5D0] text-xs font-semibold"
                 >
                   Excel
@@ -2022,7 +2117,10 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => downloadSingleReportPDF(previewReport)}
+                onClick={async () => {
+                  const { downloadSingleReportPDF } = await import('../lib/pdfGenerator.ts');
+                  await downloadSingleReportPDF(previewReport);
+                }}
                 className="h-10 px-3.5 rounded-xl bg-[#0B4F35] text-white text-xs font-semibold flex items-center gap-1.5"
               >
                 <Download className="w-4 h-4" />
@@ -2030,7 +2128,10 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => downloadReportWordSingle(previewReport)}
+                onClick={async () => {
+                  const { downloadReportWordSingle } = await import('../lib/wordReportGenerator.ts');
+                  await downloadReportWordSingle(previewReport);
+                }}
                 className="h-10 px-3.5 rounded-xl border border-blue-200 bg-blue-50 text-blue-900 text-xs font-semibold flex items-center gap-1.5"
               >
                 <FileText className="w-4 h-4" />
@@ -2038,7 +2139,10 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => downloadReportExcelSingle(previewReport)}
+                onClick={async () => {
+                  const { downloadReportExcelSingle } = await import('../lib/excelReportGenerator.ts');
+                  await downloadReportExcelSingle(previewReport);
+                }}
                 className="h-10 px-3.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 text-xs font-semibold flex items-center gap-1.5"
               >
                 <FileSpreadsheet className="w-4 h-4" />

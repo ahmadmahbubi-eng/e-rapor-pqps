@@ -220,7 +220,9 @@ export async function buildReportWordBuffer(
         report.student.pesantrenClass || report.classInfo.pesantrenLevel || '-',
       ]);
     }
-    if (srf.showClass !== false) rightPairs.push(['Kelas', report.classInfo.name]);
+    if (srf.showClass !== false) {
+      rightPairs.push(['Kelas Umum', report.student.generalClass?.trim() || '-']);
+    }
     rightPairs.push(['Semester', report.semester.name]);
     rightPairs.push(['Tahun Pelajaran', report.academicYear.name]);
 
@@ -243,14 +245,26 @@ export async function buildReportWordBuffer(
               ],
             }),
             new TableCell({
-              width: { size: 42, type: WidthType.PERCENTAGE },
+              width: { size: 2, type: WidthType.PERCENTAGE },
+              borders: noBorder,
+              children: [
+                new Paragraph({
+                  spacing: { after: 25 },
+                  children: [
+                    new TextRun({ text: l ? ':' : '', bold: false, size: 17, font: 'Georgia' }),
+                  ],
+                }),
+              ],
+            }),
+            new TableCell({
+              width: { size: 40, type: WidthType.PERCENTAGE },
               borders: noBorder,
               children: [
                 new Paragraph({
                   spacing: { after: 25 },
                   children: [
                     new TextRun({
-                      text: l ? `: ${l[1]}` : '',
+                      text: l ? l[1] : '',
                       bold: Boolean(l?.[2]),
                       size: 17,
                       font: 'Georgia',
@@ -270,12 +284,24 @@ export async function buildReportWordBuffer(
               ],
             }),
             new TableCell({
-              width: { size: 25, type: WidthType.PERCENTAGE },
+              width: { size: 2, type: WidthType.PERCENTAGE },
               borders: noBorder,
               children: [
                 new Paragraph({
                   spacing: { after: 25 },
-                  children: [new TextRun({ text: r ? `: ${r[1]}` : '', size: 17, font: 'Georgia' })],
+                  children: [
+                    new TextRun({ text: r ? ':' : '', bold: false, size: 17, font: 'Georgia' }),
+                  ],
+                }),
+              ],
+            }),
+            new TableCell({
+              width: { size: 23, type: WidthType.PERCENTAGE },
+              borders: noBorder,
+              children: [
+                new Paragraph({
+                  spacing: { after: 25 },
+                  children: [new TextRun({ text: r ? r[1] : '', size: 17, font: 'Georgia' })],
                 }),
               ],
             }),

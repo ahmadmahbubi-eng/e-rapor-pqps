@@ -260,6 +260,25 @@ export async function createServerSession(params: {
   };
 }
 
+// Short-TTL in-memory caches (safe for serverless & local server; invalidated immediately on mutations)
+const SESSION_CACHE_TTL_MS = 20_000;
+const SETTINGS_CACHE_TTL_MS = 30_000;
+
+const userSessionCache = new Map<number, { value: UserSession | null; expiresAt: number }>();
+let appSettingsCache: { value: AppSettings; expiresAt: number } | null = null;
+
+export function invalidateSessionCache(profileId?: number): void {
+  if (typeof profileId === 'number') {
+    userSessionCache.delete(profileId);
+  } else {
+    userSessionCache.clear();
+  }
+}
+
+export function invalidateSettingsCache(): void {
+  appSettingsCache = null;
+}
+
 export async function revokeSessionById(sessionId: string): Promise<void> {
   if (!sessionId) return;
   await db
@@ -269,6 +288,7 @@ export async function revokeSessionById(sessionId: string): Promise<void> {
 }
 
 export async function revokeAllProfileSessions(profileId: number): Promise<void> {
+  invalidateSessionCache(profileId);
   await db
     .update(userSessions)
     .set({ revokedAt: new Date() })
@@ -278,6 +298,7 @@ export async function revokeAllProfileSessions(profileId: number): Promise<void>
 export async function revokeAllProfileSessionsBulk(profileIds: number[]): Promise<void> {
   const uniqueIds = Array.from(new Set(profileIds.filter((id) => Number.isInteger(id) && id > 0)));
   if (uniqueIds.length === 0) return;
+  for (const id of uniqueIds) userSessionCache.delete(id);
   const now = new Date();
   for (let i = 0; i < uniqueIds.length; i += 200) {
     const chunk = uniqueIds.slice(i, i + 200);
@@ -318,15 +339,30 @@ export async function ensureSuperAdminMigration(): Promise<void> {
   }
 }
 
-export async function buildUserSession(profileId: number): Promise<UserSession | null> {
-  const profileRows = await db.select().from(profiles).where(eq(profiles.id, profileId)).limit(1);
-  const profile = profileRows[0];
-  if (!profile || !profile.isActive) return null;
+export async function buildUserSession(
+  profileId: number,
+  options?: { bypassCache?: boolean }
+): Promise<UserSession | null> {
+  const now = Date.now();
+  if (!options?.bypassCache) {
+    const cached = userSessionCache.get(profileId);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
+  }
 
-  const roleRows = await db
-    .select()
-    .from(userRoles)
-    .where(eq(userRoles.profileId, profile.id));
+  const [profileRows, roleRows, teacherRows, activeYears] = await Promise.all([
+    db.select().from(profiles).where(eq(profiles.id, profileId)).limit(1),
+    db.select().from(userRoles).where(eq(userRoles.profileId, profileId)),
+    db.select().from(teachers).where(eq(teachers.profileId, profileId)).limit(1),
+    db.select({ id: academicYears.id }).from(academicYears).where(eq(academicYears.isActive, true)).limit(1),
+  ]);
+
+  const profile = profileRows[0];
+  if (!profile || !profile.isActive) {
+    userSessionCache.set(profileId, { value: null, expiresAt: now + 5_000 });
+    return null;
+  }
 
   const roleOrder: Record<RoleType, number> = {
     super_admin: 0,
@@ -338,43 +374,67 @@ export async function buildUserSession(profileId: number): Promise<UserSession |
     (a, b) => (roleOrder[a] ?? 9) - (roleOrder[b] ?? 9)
   );
 
-  const teacherRows = await db
-    .select()
-    .from(teachers)
-    .where(eq(teachers.profileId, profile.id))
-    .limit(1);
   const teacher = teacherRows[0] ?? null;
 
   // If this profile belongs to a teacher who has been deactivated, block access immediately
   if (teacher && !teacher.isActive && !roles.includes('admin') && !roles.includes('super_admin')) {
+    userSessionCache.set(profileId, { value: null, expiresAt: now + 5_000 });
     return null;
   }
 
-  const activeYears = await db
-    .select()
-    .from(academicYears)
-    .where(eq(academicYears.isActive, true))
-    .limit(1);
   const activeYearId = activeYears[0]?.id ?? null;
 
   let homeroomClassIds: number[] = [];
   let assignments: UserSession['teacherAssignments'] = [];
 
   if (teacher) {
-    const hrRows = activeYearId
-      ? await db
-          .select()
-          .from(homeroomAssignments)
-          .where(
-            and(
-              eq(homeroomAssignments.teacherId, teacher.id),
-              eq(homeroomAssignments.academicYearId, activeYearId)
+    const [hrRows, taRows] = await Promise.all([
+      activeYearId
+        ? db
+            .select({ classId: homeroomAssignments.classId })
+            .from(homeroomAssignments)
+            .where(
+              and(
+                eq(homeroomAssignments.teacherId, teacher.id),
+                eq(homeroomAssignments.academicYearId, activeYearId)
+              )
             )
-          )
-      : await db
-          .select()
-          .from(homeroomAssignments)
-          .where(eq(homeroomAssignments.teacherId, teacher.id));
+        : db
+            .select({ classId: homeroomAssignments.classId })
+            .from(homeroomAssignments)
+            .where(eq(homeroomAssignments.teacherId, teacher.id)),
+      activeYearId
+        ? db
+            .select({
+              classId: teacherAssignments.classId,
+              className: classes.name,
+              genderGroup: classes.genderGroup,
+              subjectId: teacherAssignments.subjectId,
+              subjectName: subjects.name,
+            })
+            .from(teacherAssignments)
+            .innerJoin(classes, eq(teacherAssignments.classId, classes.id))
+            .innerJoin(subjects, eq(teacherAssignments.subjectId, subjects.id))
+            .where(
+              and(
+                eq(teacherAssignments.teacherId, teacher.id),
+                eq(teacherAssignments.academicYearId, activeYearId)
+              )
+            )
+        : db
+            .select({
+              classId: teacherAssignments.classId,
+              className: classes.name,
+              genderGroup: classes.genderGroup,
+              subjectId: teacherAssignments.subjectId,
+              subjectName: subjects.name,
+            })
+            .from(teacherAssignments)
+            .innerJoin(classes, eq(teacherAssignments.classId, classes.id))
+            .innerJoin(subjects, eq(teacherAssignments.subjectId, subjects.id))
+            .where(eq(teacherAssignments.teacherId, teacher.id)),
+    ]);
+
     homeroomClassIds = hrRows.map((h) => h.classId);
 
     // Ensure 'homeroom' role is automatically reflected if teacher is assigned as homeroom
@@ -382,36 +442,6 @@ export async function buildUserSession(profileId: number): Promise<UserSession |
       roles.push('homeroom');
     }
 
-    const taRows = activeYearId
-      ? await db
-          .select({
-            classId: teacherAssignments.classId,
-            className: classes.name,
-            genderGroup: classes.genderGroup,
-            subjectId: teacherAssignments.subjectId,
-            subjectName: subjects.name,
-          })
-          .from(teacherAssignments)
-          .innerJoin(classes, eq(teacherAssignments.classId, classes.id))
-          .innerJoin(subjects, eq(teacherAssignments.subjectId, subjects.id))
-          .where(
-            and(
-              eq(teacherAssignments.teacherId, teacher.id),
-              eq(teacherAssignments.academicYearId, activeYearId)
-            )
-          )
-      : await db
-          .select({
-            classId: teacherAssignments.classId,
-            className: classes.name,
-            genderGroup: classes.genderGroup,
-            subjectId: teacherAssignments.subjectId,
-            subjectName: subjects.name,
-          })
-          .from(teacherAssignments)
-          .innerJoin(classes, eq(teacherAssignments.classId, classes.id))
-          .innerJoin(subjects, eq(teacherAssignments.subjectId, subjects.id))
-          .where(eq(teacherAssignments.teacherId, teacher.id));
     assignments = taRows.map((a) => ({
       classId: a.classId,
       className: a.className,
@@ -421,7 +451,7 @@ export async function buildUserSession(profileId: number): Promise<UserSession |
     }));
   }
 
-  return {
+  const built: UserSession = {
     profileId: profile.id,
     uid: profile.uid,
     username: profile.username,
@@ -433,6 +463,12 @@ export async function buildUserSession(profileId: number): Promise<UserSession |
     homeroomClassIds,
     teacherAssignments: assignments,
   };
+
+  if (userSessionCache.size > 200) {
+    userSessionCache.clear();
+  }
+  userSessionCache.set(profileId, { value: built, expiresAt: now + SESSION_CACHE_TTL_MS });
+  return built;
 }
 
 export interface AuthRequest extends Request {
@@ -461,28 +497,35 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       return res.status(401).json({ error: 'Sesi sudah berakhir. Silakan masuk kembali.' });
     }
 
-    // Verify server-side session record (supports instant revocation on logout / PIN reset / deactivation)
+    // Run revocable session check and user session assembly in parallel (1 DB hop when cached!)
+    const [sessValid, session] = await Promise.all([
+      payload.sid
+        ? db
+            .select({ id: userSessions.id })
+            .from(userSessions)
+            .where(
+              and(
+                eq(userSessions.id, payload.sid),
+                eq(userSessions.profileId, payload.pid),
+                isNull(userSessions.revokedAt),
+                gt(userSessions.expiresAt, new Date())
+              )
+            )
+            .limit(1)
+            .then((rows) => rows.length > 0)
+        : Promise.resolve(true),
+      buildUserSession(payload.pid),
+    ]);
+
+    if (!sessValid) {
+      invalidateSessionCache(payload.pid);
+      clearSessionCookie(res);
+      return res.status(401).json({ error: 'Sesi telah dicabut atau berakhir. Silakan masuk kembali.' });
+    }
     if (payload.sid) {
-      const sessRows = await db
-        .select()
-        .from(userSessions)
-        .where(
-          and(
-            eq(userSessions.id, payload.sid),
-            eq(userSessions.profileId, payload.pid),
-            isNull(userSessions.revokedAt),
-            gt(userSessions.expiresAt, new Date())
-          )
-        )
-        .limit(1);
-      if (sessRows.length === 0) {
-        clearSessionCookie(res);
-        return res.status(401).json({ error: 'Sesi telah dicabut atau berakhir. Silakan masuk kembali.' });
-      }
       req.sessionId = payload.sid;
     }
 
-    const session = await buildUserSession(payload.pid);
     if (!session) {
       clearSessionCookie(res);
       return res.status(403).json({
@@ -590,9 +633,14 @@ export async function setSettingMeta(key: string, value: unknown, actorProfileId
         updatedAt: new Date(),
       },
     });
+  invalidateSettingsCache();
 }
 
-export async function getAppSettings(): Promise<AppSettings> {
+export async function getAppSettings(options?: { bypassCache?: boolean }): Promise<AppSettings> {
+  const now = Date.now();
+  if (!options?.bypassCache && appSettingsCache && appSettingsCache.expiresAt > now) {
+    return appSettingsCache.value;
+  }
   try {
     const rows = await db.select().from(settings);
     const merged: Record<string, unknown> = { ...DEFAULT_APP_SETTINGS };
@@ -632,7 +680,9 @@ export async function getAppSettings(): Promise<AppSettings> {
     ) {
       merged.logoUrl = '/logo-pqps.jpeg';
     }
-    return merged as unknown as AppSettings;
+    const result = merged as unknown as AppSettings;
+    appSettingsCache = { value: result, expiresAt: now + SETTINGS_CACHE_TTL_MS };
+    return result;
   } catch (error) {
     recordSafeSystemError('SETTINGS_READ_FAILED', 'getAppSettings');
     console.error('Failed to fetch settings:', error);
@@ -714,7 +764,8 @@ export async function saveAppSettings(
       });
   }
 
-  const nextSettings = await getAppSettings();
+  invalidateSettingsCache();
+  const nextSettings = await getAppSettings({ bypassCache: true });
 
   const touchedReportKeys = entries.map(([k]) => k).filter((k) => REPORT_CONFIG_KEYS.has(k));
   if (touchedReportKeys.length > 0) {

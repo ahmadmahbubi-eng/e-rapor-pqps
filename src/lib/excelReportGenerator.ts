@@ -123,7 +123,7 @@ function addReportWorksheet(
       report.student.pesantrenClass || report.classInfo.pesantrenLevel || '-',
       true,
     ],
-    ['NIS', studentNis, 'Kelas', report.classInfo.name, false],
+    ['NIS', studentNis, 'Kelas Umum', report.student.generalClass?.trim() || '-', false],
     ['Nama Pesantren', report.settings.institutionName, 'Semester', report.semester.name, false],
     ['Alamat Pesantren', report.settings.address, 'Tahun Pelajaran', report.academicYear.name, false],
   ];
@@ -140,9 +140,18 @@ function addReportWorksheet(
     cLKey.alignment = { vertical: 'middle' };
 
     const cLVal = ws.getCell(`C${rowIdx}`);
-    cLVal.value = lKey === 'NIS' ? `: ${String(lVal)}` : `: ${lVal}`;
+    if (boldLeft) {
+      cLVal.value = {
+        richText: [
+          { text: ': ', font: { name: 'Georgia', size: 9.5, bold: false } },
+          { text: String(lVal), font: { name: 'Georgia', size: 9.5, bold: true } },
+        ],
+      };
+    } else {
+      cLVal.value = `: ${String(lVal)}`;
+      cLVal.font = { name: 'Georgia', size: 9.5, bold: false };
+    }
     if (lKey === 'NIS') cLVal.numFmt = '@';
-    cLVal.font = { name: 'Georgia', size: 9.5, bold: Boolean(boldLeft) };
     cLVal.alignment = { vertical: 'middle', wrapText: true };
 
     const cRKey = ws.getCell(`E${rowIdx}`);

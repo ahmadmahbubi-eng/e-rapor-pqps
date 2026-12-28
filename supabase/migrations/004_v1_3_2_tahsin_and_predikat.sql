@@ -118,4 +118,8 @@ BEGIN
   END IF;
 END $$;
 
+-- 5. Tambah kolom opsional `general_class` (Kelas Umum manual) secara aman & idempoten
+ALTER TABLE students ADD COLUMN IF NOT EXISTS general_class TEXT DEFAULT '';
+ALTER TABLE student_enrollments ADD COLUMN IF NOT EXISTS general_class TEXT DEFAULT '';
+
 COMMIT;

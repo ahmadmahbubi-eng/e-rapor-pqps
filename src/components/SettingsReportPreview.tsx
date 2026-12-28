@@ -1,5 +1,4 @@
 import React, { useState } from 'react';
-import { downloadSingleReportPDF } from '../lib/pdfGenerator.ts';
 import { getReportLegendCategories } from '../shared/academic.ts';
 import type { AppSettings, FullReportCardDTO, GradeCategoryDTO, SubjectDTO } from '../shared/types.ts';
 import { Eye, FileDown } from 'lucide-react';
@@ -47,6 +46,7 @@ export const SettingsReportPreview: React.FC<SettingsReportPreviewProps> = ({
       currentClassId: 1,
       currentClassName: 'VII (Tujuh)',
       pesantrenClass: 'IV (Empat)',
+      generalClass: 'VII SMP',
       parentName: 'Bapak Wali Santri',
       parentWhatsapp: '',
       address: draftSettings.address,
@@ -119,6 +119,7 @@ export const SettingsReportPreview: React.FC<SettingsReportPreviewProps> = ({
   const handleTestPdf = async () => {
     setDownloading(true);
     try {
+      const { downloadSingleReportPDF } = await import('../lib/pdfGenerator.ts');
       await downloadSingleReportPDF(buildSampleReport());
     } finally {
       setDownloading(false);
@@ -211,41 +212,56 @@ export const SettingsReportPreview: React.FC<SettingsReportPreviewProps> = ({
         {/* Identity Grid */}
         <div className="grid grid-cols-2 gap-x-4 gap-y-0.5 py-2.5 text-[10px]">
           <div className="space-y-0.5">
-            <p>
-              <span className="text-[#55665F]">Nama Santri:</span> <strong>CONTOH SANTRI</strong>
-            </p>
+            <div className="grid grid-cols-[88px_8px_1fr] items-start">
+              <span className="text-[#55665F]">Nama Santri</span>
+              <span className="text-center font-normal">:</span>
+              <strong>CONTOH SANTRI</strong>
+            </div>
             {showNis && (
-              <p>
-                <span className="text-[#55665F]">NIS:</span> 202500101
-              </p>
+              <div className="grid grid-cols-[88px_8px_1fr] items-start">
+                <span className="text-[#55665F]">NIS</span>
+                <span className="text-center font-normal">:</span>
+                <span className="font-mono-num">202500101</span>
+              </div>
             )}
-            <p>
-              <span className="text-[#55665F]">Pesantren:</span> {draftSettings.institutionName}
-            </p>
+            <div className="grid grid-cols-[88px_8px_1fr] items-start">
+              <span className="text-[#55665F]">Pesantren</span>
+              <span className="text-center font-normal">:</span>
+              <span>{draftSettings.institutionName}</span>
+            </div>
             {srf.showAddress && (
-              <p className="truncate">
-                <span className="text-[#55665F]">Alamat:</span> {draftSettings.address}
-              </p>
+              <div className="grid grid-cols-[88px_8px_1fr] items-start">
+                <span className="text-[#55665F]">Alamat</span>
+                <span className="text-center font-normal">:</span>
+                <span className="truncate">{draftSettings.address}</span>
+              </div>
             )}
           </div>
           <div className="space-y-0.5">
             {srf.showPesantrenClass && (
-              <p>
-                <span className="text-[#55665F]">Kelas Pesantren:</span> IV (Empat)
-              </p>
+              <div className="grid grid-cols-[84px_8px_1fr] items-start">
+                <span className="text-[#55665F]">Kelas Pesantren</span>
+                <span className="text-center font-normal">:</span>
+                <span>IV (Empat)</span>
+              </div>
             )}
             {srf.showClass && (
-              <p>
-                <span className="text-[#55665F]">Kelas:</span> VII (Tujuh)
-              </p>
+              <div className="grid grid-cols-[84px_8px_1fr] items-start">
+                <span className="text-[#55665F]">Kelas Umum</span>
+                <span className="text-center font-normal">:</span>
+                <span>VII SMP</span>
+              </div>
             )}
-            <p>
-              <span className="text-[#55665F]">Semester:</span>{' '}
-              {previewSem === 1 ? 'Ganjil (Satu)' : 'Genap (Dua)'}
-            </p>
-            <p>
-              <span className="text-[#55665F]">Tahun Pelajaran:</span> 2025/2026
-            </p>
+            <div className="grid grid-cols-[84px_8px_1fr] items-start">
+              <span className="text-[#55665F]">Semester</span>
+              <span className="text-center font-normal">:</span>
+              <span>{previewSem === 1 ? 'Ganjil (Satu)' : 'Genap (Dua)'}</span>
+            </div>
+            <div className="grid grid-cols-[84px_8px_1fr] items-start">
+              <span className="text-[#55665F]">Tahun Pelajaran</span>
+              <span className="text-center font-normal">:</span>
+              <span className="font-mono-num">2025/2026</span>
+            </div>
           </div>
         </div>
 

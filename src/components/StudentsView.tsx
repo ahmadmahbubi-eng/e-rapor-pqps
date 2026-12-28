@@ -1,11 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
-import { downloadStudentTemplateXlsx } from '../lib/excelTemplates.ts';
-import {
-  exportStudentsToExcel,
-  parseExcelForImport,
-  type ParsedExcelImportResult,
-} from '../lib/excelUtils.ts';
+import type { ParsedExcelImportResult } from '../lib/excelUtils.ts';
 import { formatDecimalID, getStudentNis } from '../shared/academic.ts';
 import type {
   BulkDeletePreviewDTO,
@@ -78,6 +73,7 @@ const EMPTY_FORM = {
   birthDate: '',
   currentClassId: '',
   pesantrenClass: 'IV (Empat)',
+  generalClass: '',
   parentName: '',
   parentWhatsapp: '',
   address: '',
@@ -358,6 +354,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
       birthDate: st.birthDate || '',
       currentClassId: st.currentClassId ? String(st.currentClassId) : '',
       pesantrenClass: st.pesantrenClass || 'IV (Empat)',
+      generalClass: st.generalClass || '',
       parentName: st.parentName || '',
       parentWhatsapp: st.parentWhatsapp || '',
       address: st.address || '',
@@ -455,6 +452,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
     }));
 
   const parseChosenFile = async (file: File, preferredSheet?: string) => {
+    const { parseExcelForImport } = await import('../lib/excelUtils.ts');
     const parsed = await parseExcelForImport(file, 'students', preferredSheet);
     setParsedExcel(parsed);
     setColMap(parsed.suggestedMapping);
@@ -560,9 +558,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() =>
-              exportStudentsToExcel(students, genderTab === 'P' ? 'Perempuan' : 'Laki-laki')
-            }
+            onClick={async () => {
+              const { exportStudentsToExcel } = await import('../lib/excelUtils.ts');
+              exportStudentsToExcel(students, genderTab === 'P' ? 'Perempuan' : 'Laki-laki');
+            }}
             className="h-10 px-3.5 rounded-xl border border-[#CBD5D0] text-xs font-semibold text-[#111815] hover:bg-[#F6F8F7] flex items-center gap-1.5 whitespace-nowrap"
           >
             <Download className="w-4 h-4 text-[#0B4F35]" />
@@ -572,7 +571,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
             <>
               <button
                 type="button"
-                onClick={() => downloadStudentTemplateXlsx()}
+                onClick={async () => {
+                  const { downloadStudentTemplateXlsx } = await import('../lib/excelTemplates.ts');
+                  await downloadStudentTemplateXlsx();
+                }}
                 className="h-10 px-3.5 rounded-xl border border-[#CBD5D0] text-xs font-semibold text-[#111815] hover:bg-[#F6F8F7] flex items-center gap-1.5 whitespace-nowrap"
               >
                 <FileSpreadsheet className="w-4 h-4 text-[#B88B22]" />
@@ -928,6 +930,9 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
                         {st.pesantrenClass && (
                           <p className="text-[#55665F]">Pesantren: {st.pesantrenClass}</p>
                         )}
+                        {st.generalClass && (
+                          <p className="text-[#0B4F35]">Umum: {st.generalClass}</p>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-xs">
                         <p className="text-[#111815]">{st.parentName || '-'}</p>
@@ -1150,6 +1155,18 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
                     className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5D0] text-sm"
                   />
                 </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold mb-1">
+                    Kelas Umum (Opsional / Manual)
+                  </label>
+                  <input
+                    type="text"
+                    value={form.generalClass}
+                    onChange={(e) => setForm({ ...form, generalClass: e.target.value })}
+                    placeholder="Contoh: VII SMP / Kelas 5 SD"
+                    className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5D0] text-sm"
+                  />
+                </div>
                 <div>
                   <label className="block text-xs font-semibold mb-1">Tempat Lahir</label>
                   <input
@@ -1333,7 +1350,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
                   </p>
                   <button
                     type="button"
-                    onClick={() => downloadStudentTemplateXlsx()}
+                    onClick={async () => {
+                      const { downloadStudentTemplateXlsx } = await import('../lib/excelTemplates.ts');
+                      await downloadStudentTemplateXlsx();
+                    }}
                     className="text-xs font-semibold text-[#0B4F35] hover:underline inline-flex items-center gap-1"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />

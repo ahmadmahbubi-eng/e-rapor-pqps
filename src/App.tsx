@@ -174,53 +174,61 @@ export default function App() {
     setPwaModalOpen(true);
   }, [canPrompt, promptInstall]);
 
-  // Initial bootstrap + revocable server session recovery (/api/auth/me)
+  // Initial revocable server session recovery (/api/auth/me) — only fetch /public/bootstrap if unauthenticated
   useEffect(() => {
     let active = true;
-    fetch('/api/public/bootstrap')
-      .then((r) => r.json())
-      .then((data: BootstrapInfo) => {
-        if (!active) return;
-        setBootstrap(data);
-        if (data?.connected && data?.settings) {
-          try {
-            localStorage.setItem(
-              BOOTSTRAP_BRAND_CACHE_KEY,
-              JSON.stringify({
-                connected: true,
-                hasAdmin: data.hasAdmin,
-                settings: data.settings,
-              })
-            );
-          } catch {
-            // ignore storage errors
+
+    const loadPublicBootstrap = () => {
+      fetch('/api/public/bootstrap')
+        .then((r) => r.json())
+        .then((data: BootstrapInfo) => {
+          if (!active) return;
+          setBootstrap(data);
+          if (data?.connected && data?.settings) {
+            try {
+              localStorage.setItem(
+                BOOTSTRAP_BRAND_CACHE_KEY,
+                JSON.stringify({
+                  connected: true,
+                  hasAdmin: data.hasAdmin,
+                  settings: data.settings,
+                })
+              );
+            } catch {
+              // ignore storage errors
+            }
           }
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setBootstrap((prev) =>
-            prev
-              ? { ...prev, connected: false, error: 'Tidak dapat terhubung ke server E-RAPOR PQPS.' }
-              : {
-                  connected: false,
-                  hasAdmin: true,
-                  error: 'Tidak dapat terhubung ke server E-RAPOR PQPS.',
-                }
-          );
-        }
-      });
+        })
+        .catch(() => {
+          if (active) {
+            setBootstrap((prev) =>
+              prev
+                ? { ...prev, connected: false, error: 'Tidak dapat terhubung ke server E-RAPOR PQPS.' }
+                : {
+                    connected: false,
+                    hasAdmin: true,
+                    error: 'Tidak dapat terhubung ke server E-RAPOR PQPS.',
+                  }
+            );
+          }
+        });
+    };
 
     apiRequest<{ session: UserSession; activeRole?: RoleType }>('/auth/me')
       .then((res) => {
-        if (!active || !res?.session) return;
-        const initialRole = pickInitialRole(res.session.roles);
-        setActiveRoleHeader(initialRole);
-        setActiveRole(initialRole);
-        setSession(res.session);
+        if (!active) return;
+        if (res?.session) {
+          const initialRole = pickInitialRole(res.session.roles);
+          setActiveRoleHeader(initialRole);
+          setActiveRole(initialRole);
+          setSession(res.session);
+        } else {
+          loadPublicBootstrap();
+        }
       })
       .catch(() => {
-        // Not logged in or revoked session — show login screen cleanly
+        // Not logged in or revoked session — load login screen branding cleanly
+        if (active) loadPublicBootstrap();
       })
       .finally(() => {
         if (active) setRestoringSession(false);
@@ -270,38 +278,48 @@ export default function App() {
     }
   }, []);
 
-  // Role-scoped Realtime sync — lightweight on mobile (never refetches inactive views!)
-  useRealtimeSync(Boolean(session), activeRole, (evt) => {
-    const isPoll = evt.type === 'sync:poll';
-    if (!isPoll) {
-      setRealtimeTick((t) => t + 1);
-    }
-    if (evt.type === 'settings:updated' || evt.type === 'data:changed') {
-      loadContext();
-    }
-    if (activeMenuRef.current === 'dashboard') {
-      dashboardStaleRef.current = false;
-      loadDashboard(selectedSemesterId);
-    } else {
-      dashboardStaleRef.current = true;
-    }
-  });
+  // Low Data Mode (default ON): disables automatic polling & background realtime calls completely
+  const lowDataMode = context?.settings?.lowDataMode !== false;
 
-  // Load context & dashboard after login (even when selectedSemesterId === 0 on empty DB!)
+  // Role-scoped Realtime sync — completely idle when Low Data Mode is ON
+  useRealtimeSync(
+    Boolean(session && context),
+    activeRole,
+    (evt) => {
+      const isPoll = evt.type === 'sync:poll';
+      if (!isPoll) {
+        setRealtimeTick((t) => t + 1);
+      }
+      if (evt.type === 'settings:updated' || evt.type === 'data:changed') {
+        loadContext();
+      }
+      if (activeMenuRef.current === 'dashboard') {
+        dashboardStaleRef.current = false;
+        loadDashboard(selectedSemesterId);
+      } else {
+        dashboardStaleRef.current = true;
+      }
+    },
+    lowDataMode
+  );
+
+  // Load master context once per login/role
   useEffect(() => {
     if (!session) return;
     loadContext();
   }, [session?.profileId, activeRole, loadContext]);
 
+  // Wait until context has resolved selectedSemesterId before loading dashboard (prevents double fetch on login!)
+  const contextReady = Boolean(context);
   useEffect(() => {
-    if (!session) return;
+    if (!session || !contextReady) return;
     if (activeMenuRef.current === 'dashboard') {
       dashboardStaleRef.current = false;
       loadDashboard(selectedSemesterId);
     } else {
       dashboardStaleRef.current = true;
     }
-  }, [session?.profileId, activeRole, selectedSemesterId, loadDashboard]);
+  }, [session?.profileId, activeRole, contextReady, selectedSemesterId, loadDashboard]);
 
   // Refresh dashboard lazily only when navigating back to it after changes
   useEffect(() => {

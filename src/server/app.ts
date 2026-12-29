@@ -5,6 +5,7 @@ import { coreRouter } from './routes-core.ts';
 import { bulkRouter } from './routes-bulk.ts';
 import { academicRouter } from './routes-academic.ts';
 import { governanceRouter } from './routes-governance.ts';
+import { getAppSettings } from './auth.ts';
 import { APP_VERSION } from '../shared/academic.ts';
 
 let cachedApp: express.Express | null = null;
@@ -106,13 +107,17 @@ export function createExpressApp(): express.Express {
   app.get('/api/health', async (_req, res) => {
     try {
       await db.execute(sql`SELECT 1`);
+      const appSettings = await getAppSettings().catch(() => null);
+      const lowDataMode = appSettings ? appSettings.lowDataMode !== false : true;
       res.json({
         ok: true,
         status: 'ok',
         version: APP_VERSION,
         runtime: process.env.VERCEL === '1' ? 'vercel-serverless' : 'node-server',
-        realtimeMode:
-          process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY
+        lowDataMode,
+        realtimeMode: lowDataMode
+          ? 'manual'
+          : process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY
             ? 'supabase'
             : process.env.VERCEL === '1'
               ? 'polling'

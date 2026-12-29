@@ -126,6 +126,8 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
   const dirtyRankingIdsRef = useRef<Set<number>>(new Set());
   const dirtyPromotionIdsRef = useRef<Set<number>>(new Set());
   const lastContextKeyRef = useRef<string>('');
+  const lastReportsQueryKeyRef = useRef<string>('');
+  const loadSeqRef = useRef<number>(0);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -236,9 +238,11 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
 
   const currentClass = scopedClasses.find((c) => c.id === selectedClassId) || null;
 
-  const loadTabData = async (isBackgroundRefresh = false) => {
+  const loadTabData = async (isBackgroundRefresh = false, forceReports = true) => {
+    const seq = ++loadSeqRef.current;
     if (!effectiveSemester || !selectedClassId) {
       lastContextKeyRef.current = '';
+      lastReportsQueryKeyRef.current = '';
       dirtyNoteIdsRef.current.clear();
       dirtyGeneralClassIdsRef.current.clear();
       dirtyRankingIdsRef.current.clear();
@@ -254,6 +258,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
     const isSameContext = lastContextKeyRef.current === ctxKey;
     if (!isSameContext) {
       lastContextKeyRef.current = ctxKey;
+      lastReportsQueryKeyRef.current = '';
       dirtyNoteIdsRef.current.clear();
       dirtyGeneralClassIdsRef.current.clear();
       dirtyRankingIdsRef.current.clear();
@@ -261,55 +266,64 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
       setDirtyNoteIds(new Set());
       setDirtyGeneralClassIds(new Set());
     }
+    const qs = new URLSearchParams({
+      semesterId: String(effectiveSemester.id),
+      classId: String(selectedClassId),
+      ...(statusFilter !== 'all' ? { status: statusFilter } : {}),
+      ...(search.trim() ? { q: search.trim() } : {}),
+    });
+    const reportsQueryKey = qs.toString();
+    const shouldFetchReports =
+      forceReports || isBackgroundRefresh || lastReportsQueryKeyRef.current !== reportsQueryKey;
+
     if (!isBackgroundRefresh || !isSameContext) {
       setLoading(true);
     }
     setLoadError(null);
     try {
-      const qs = new URLSearchParams({
-        semesterId: String(effectiveSemester.id),
-        classId: String(selectedClassId),
-        ...(statusFilter !== 'all' ? { status: statusFilter } : {}),
-        ...(search.trim() ? { q: search.trim() } : {}),
-      });
-      const repList = await apiRequest<ReportCardSummaryDTO[]>(`/reports?${qs.toString()}`);
-      setReports(repList);
+      if (shouldFetchReports) {
+        const repList = await apiRequest<ReportCardSummaryDTO[]>(`/reports?${reportsQueryKey}`);
+        if (seq !== loadSeqRef.current) return;
+        lastReportsQueryKeyRef.current = reportsQueryKey;
+        setReports(repList);
 
-      // Preserve unsaved Nasehat & Motivasi notes during realtime sync / polling!
-      setNotesDraft((prev) => {
-        const nextNotes: Record<number, string> = {};
-        for (const r of repList) {
-          if (isSameContext && dirtyNoteIdsRef.current.has(r.studentId) && prev[r.studentId] !== undefined) {
-            nextNotes[r.studentId] = prev[r.studentId];
-          } else {
-            nextNotes[r.studentId] = r.homeroomNote || '';
+        // Preserve unsaved Nasehat & Motivasi notes during realtime sync / polling!
+        setNotesDraft((prev) => {
+          const nextNotes: Record<number, string> = {};
+          for (const r of repList) {
+            if (isSameContext && dirtyNoteIdsRef.current.has(r.studentId) && prev[r.studentId] !== undefined) {
+              nextNotes[r.studentId] = prev[r.studentId];
+            } else {
+              nextNotes[r.studentId] = r.homeroomNote || '';
+            }
           }
-        }
-        return nextNotes;
-      });
+          return nextNotes;
+        });
 
-      // Preserve unsaved Kelas Umum inputs during realtime sync / polling!
-      setGeneralClassDraft((prev) => {
-        const nextGC: Record<number, string> = {};
-        for (const r of repList) {
-          if (
-            isSameContext &&
-            dirtyGeneralClassIdsRef.current.has(r.studentId) &&
-            prev[r.studentId] !== undefined
-          ) {
-            nextGC[r.studentId] = prev[r.studentId];
-          } else {
-            nextGC[r.studentId] = r.generalClass || '';
+        // Preserve unsaved Kelas Umum inputs during realtime sync / polling!
+        setGeneralClassDraft((prev) => {
+          const nextGC: Record<number, string> = {};
+          for (const r of repList) {
+            if (
+              isSameContext &&
+              dirtyGeneralClassIdsRef.current.has(r.studentId) &&
+              prev[r.studentId] !== undefined
+            ) {
+              nextGC[r.studentId] = prev[r.studentId];
+            } else {
+              nextGC[r.studentId] = r.generalClass || '';
+            }
           }
-        }
-        return nextGC;
-      });
+          return nextGC;
+        });
+      }
 
       if (canManage && selectedClassId) {
         if (tab === 'ranking') {
           const rkList = await apiRequest<RankingDTO[]>(
             `/rankings?classId=${selectedClassId}&semesterId=${effectiveSemester.id}`
           );
+          if (seq !== loadSeqRef.current) return;
           setRankings((prev) => {
             if (!isBackgroundRefresh || !isSameContext || dirtyRankingIdsRef.current.size === 0) {
               return rkList;
@@ -326,6 +340,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
           const prList = await apiRequest<PromotionDTO[]>(
             `/promotions?classId=${selectedClassId}&semesterId=${effectiveSemester.id}`
           );
+          if (seq !== loadSeqRef.current) return;
           setPromotions((prev) => {
             if (!isBackgroundRefresh || !isSameContext || dirtyPromotionIdsRef.current.size === 0) {
               return prList;
@@ -340,18 +355,21 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
         }
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       const msg = err instanceof ApiError ? err.message : 'Gagal memuat data rapor dari server.';
       setLoadError(msg);
       showToast('error', msg);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     const ctxKey = `${effectiveSemester?.id ?? 0}:${selectedClassId}`;
     const isBg = lastContextKeyRef.current === ctxKey && realtimeTick > 0;
-    loadTabData(isBg);
+    loadTabData(isBg, false);
   }, [effectiveSemester?.id, selectedClassId, tab, statusFilter, realtimeTick]);
 
   // --- PREVIEW, PDF, WORD (.docx), EXCEL (.xlsx) & PRINT ---

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   academicYears,
@@ -54,8 +54,19 @@ import {
   verifySessionToken,
   writeAuditLog,
 } from './auth.ts';
+import {
+  getDashboardCache,
+  getReferenceCache,
+  invalidateReferenceCache,
+  setDashboardCache,
+  setReferenceCache,
+} from './cache.ts';
 import { ensureCoreSetup, OFFICIAL_ADMIN_BOOTSTRAPPED_KEY, OFFICIAL_ADMIN_DEFAULTS } from './seed.ts';
-import { resolveDefaultSubjectIdsForNewClass } from './helpers.ts';
+import {
+  getCompetencyTemplatesCached,
+  getGradeCategoriesCached,
+  resolveDefaultSubjectIdsForNewClass,
+} from './helpers.ts';
 import { broadcastEvent, getAllowedRealtimeConfigForSession } from './realtime.ts';
 import type {
   ClassGenderGroup,
@@ -167,6 +178,11 @@ function normalizeYesNo(raw: unknown): boolean {
 // Public status & branding (for login page — zero demo mode exposure)
 coreRouter.get('/public/bootstrap', async (_req, res) => {
   try {
+    const cached = getReferenceCache<Record<string, unknown>>('public_bootstrap');
+    if (cached) {
+      return res.json(cached);
+    }
+
     await ensureCoreSetup();
     const [appSettings, adminRows] = await Promise.all([
       getAppSettings(),
@@ -177,7 +193,7 @@ coreRouter.get('/public/bootstrap', async (_req, res) => {
         .limit(1),
     ]);
 
-    res.json({
+    const payload = {
       connected: true,
       hasAdmin: adminRows.length > 0,
       hasDemoData: false,
@@ -191,7 +207,11 @@ coreRouter.get('/public/bootstrap', async (_req, res) => {
         accentColor: appSettings.accentColor,
         logoUrl: appSettings.logoUrl,
       },
-    });
+    };
+    if (payload.hasAdmin) {
+      setReferenceCache('public_bootstrap', payload, 60_000);
+    }
+    res.json(payload);
   } catch (error) {
     console.error('Bootstrap check failed:', error);
     res.status(503).json({
@@ -204,6 +224,14 @@ coreRouter.get('/public/bootstrap', async (_req, res) => {
 // Public minimal active teacher list for teacher name-picker login (ZERO phone/email/address/PIN!)
 coreRouter.get('/public/teachers', async (_req, res) => {
   try {
+    const cached = getReferenceCache<{
+      teachers: PublicTeacherPickerItem[];
+      activationOpen: boolean;
+    }>('public_teachers');
+    if (cached) {
+      return res.json(cached);
+    }
+
     await ensureCoreSetup();
     const now = new Date();
     const [appSettings, activeTeachers, activeCodes] = await Promise.all([
@@ -221,7 +249,7 @@ coreRouter.get('/public/teachers', async (_req, res) => {
         .where(eq(teachers.isActive, true))
         .orderBy(asc(teachers.fullName)),
       db
-        .select({ teacherId: teacherActivationCodes.teacherId })
+        .selectDistinct({ teacherId: teacherActivationCodes.teacherId })
         .from(teacherActivationCodes)
         .where(
           and(
@@ -241,7 +269,7 @@ coreRouter.get('/public/teachers', async (_req, res) => {
         ? await db
             .select({
               id: profiles.id,
-              passwordHash: profiles.passwordHash,
+              hasPin: sql<boolean>`(${profiles.passwordHash} IS NOT NULL AND ${profiles.passwordHash} <> '')`,
               mustChangePin: profiles.mustChangePin,
               isActive: profiles.isActive,
             })
@@ -259,7 +287,7 @@ coreRouter.get('/public/teachers', async (_req, res) => {
       })
       .map((t) => {
         const p = t.profileId ? profMap.get(t.profileId) : null;
-        const hasPin = Boolean(p?.passwordHash);
+        const hasPin = Boolean(p?.hasPin);
         const allowPinSetup = Boolean(t.allowPinSetup);
         return {
           id: t.id,
@@ -274,7 +302,9 @@ coreRouter.get('/public/teachers', async (_req, res) => {
         };
       });
 
-    res.json({ teachers: items, activationOpen });
+    const payload = { teachers: items, activationOpen };
+    setReferenceCache('public_teachers', payload, 30_000);
+    res.json(payload);
   } catch (error) {
     console.error('Public teacher picker error:', error);
     res.status(500).json({ error: 'Gagal memuat daftar guru.' });
@@ -742,6 +772,7 @@ coreRouter.post('/auth/teacher/activate', async (req, res) => {
       summary: `Guru ${teacher.fullName} menyelesaikan aktivasi akun dan membuat PIN pribadi`,
     });
 
+    invalidateReferenceCache('public_teachers');
     res.json({ token: srvSess.token, session });
   } catch (error) {
     console.error('Teacher activation error:', error);
@@ -1016,7 +1047,12 @@ coreRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res) => {
 // Role-scoped realtime subscription configuration
 coreRouter.get('/realtime/config', requireAuth, async (req: AuthRequest, res) => {
   const effectiveRole: RoleType = isSessionAdmin(req.session) ? 'admin' : 'teacher';
-  const cfg = getAllowedRealtimeConfigForSession(req.session!, effectiveRole);
+  const appSettings = await getAppSettings();
+  const cfg = getAllowedRealtimeConfigForSession(
+    req.session!,
+    effectiveRole,
+    appSettings.lowDataMode !== false
+  );
   res.json(cfg);
 });
 
@@ -1195,8 +1231,17 @@ coreRouter.post('/auth/change-password', requireAuth, async (req: AuthRequest, r
 // App master context (years, semesters, classes, subjects, categories, templates, settings)
 coreRouter.get('/context', requireAuth, async (req: AuthRequest, res) => {
   try {
-    await ensureCoreSetup();
     const isAdmin = isSessionAdmin(req.session);
+    const cacheKey = `context_ref:${isAdmin ? 'admin' : 'teacher'}`;
+    const cachedRef = getReferenceCache<Record<string, unknown>>(cacheKey);
+    if (cachedRef) {
+      return res.json({
+        session: req.session,
+        ...cachedRef,
+      });
+    }
+
+    await ensureCoreSetup();
     const [
       years,
       sems,
@@ -1215,13 +1260,26 @@ coreRouter.get('/context', requireAuth, async (req: AuthRequest, res) => {
       db.select().from(semesters).orderBy(asc(semesters.number)),
       db.select().from(classes).orderBy(asc(classes.genderGroup), asc(classes.levelOrder), asc(classes.name)),
       db.select().from(subjects).orderBy(asc(subjects.displayOrder), asc(subjects.name)),
-      db.select().from(classSubjects).orderBy(asc(classSubjects.displayOrder)),
-      db.select().from(homeroomAssignments),
+      db
+        .select({
+          classId: classSubjects.classId,
+          subjectId: classSubjects.subjectId,
+          displayOrder: classSubjects.displayOrder,
+        })
+        .from(classSubjects)
+        .orderBy(asc(classSubjects.displayOrder)),
+      db
+        .select({
+          classId: homeroomAssignments.classId,
+          academicYearId: homeroomAssignments.academicYearId,
+          teacherId: homeroomAssignments.teacherId,
+        })
+        .from(homeroomAssignments),
       db
         .select({ id: teachers.id, fullName: teachers.fullName, title: teachers.title })
         .from(teachers),
-      db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
-      db.select().from(competencyTemplates),
+      getGradeCategoriesCached(),
+      getCompetencyTemplatesCached(),
       getAppSettings(),
       db
         .select({
@@ -1286,15 +1344,40 @@ coreRouter.get('/context', requireAuth, async (req: AuthRequest, res) => {
       hasGrades: usedSubjectIds.has(s.id),
     }));
 
-    res.json({
-      session: req.session,
+    // For non-admin teachers, omit large base64 signature/stamp blobs from general context
+    // (full print/report endpoints still fetch complete settings directly when needed)
+    const contextSettings = isAdmin
+      ? appSettings
+      : {
+          ...appSettings,
+          leaderSignatureUrl:
+            appSettings.leaderSignatureUrl &&
+            appSettings.leaderSignatureUrl.startsWith('data:image/') &&
+            appSettings.leaderSignatureUrl.length > 2048
+              ? ''
+              : appSettings.leaderSignatureUrl,
+          stampUrl:
+            appSettings.stampUrl &&
+            appSettings.stampUrl.startsWith('data:image/') &&
+            appSettings.stampUrl.length > 2048
+              ? ''
+              : appSettings.stampUrl,
+        };
+
+    const refPayload = {
       academicYears: years,
       semesters: enrichedSemesters,
       classes: enrichedClasses,
       subjects: enrichedSubjects,
       gradeCategories: getUniqueSortedGradeCategories(cats),
       competencyTemplates: tpls,
-      settings: appSettings,
+      settings: contextSettings,
+    };
+    setReferenceCache(cacheKey, refPayload, 60_000);
+
+    res.json({
+      session: req.session,
+      ...refPayload,
     });
   } catch (error) {
     console.error('Context load failed:', error);
@@ -1308,6 +1391,11 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
     const requestedSemId = Number(req.query.semesterId || 0);
     const session = req.session!;
     const isAdmin = isSessionAdmin(session);
+    const dashCacheKey = `${isAdmin ? 'admin' : `tch:${session.profileId}`}:${requestedSemId}`;
+    const cachedDash = getDashboardCache<DashboardDataDTO>(dashCacheKey);
+    if (cachedDash) {
+      return res.json(cachedDash);
+    }
 
     const [years, sems] = await Promise.all([
       db.select().from(academicYears).orderBy(desc(academicYears.name)),
@@ -1350,7 +1438,13 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
       : await Promise.all([
           activeYear
             ? db
-                .select()
+                .select({
+                  id: classes.id,
+                  name: classes.name,
+                  genderGroup: classes.genderGroup,
+                  academicYearId: classes.academicYearId,
+                  isActive: classes.isActive,
+                })
                 .from(classes)
                 .where(
                   teacherAllowedClassIds
@@ -1362,7 +1456,13 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
                     : and(eq(classes.academicYearId, activeYear.id), eq(classes.isActive, true))
                 )
             : db
-                .select()
+                .select({
+                  id: classes.id,
+                  name: classes.name,
+                  genderGroup: classes.genderGroup,
+                  academicYearId: classes.academicYearId,
+                  isActive: classes.isActive,
+                })
                 .from(classes)
                 .where(
                   teacherAllowedClassIds
@@ -1718,24 +1818,20 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
 
     let teacherPinStatus: DashboardDataDTO['teacherPinStatus'] = undefined;
     if (isAdmin) {
+      const teacherProfileIds = allTeachers
+        .map((t) => t.profileId)
+        .filter((pid): pid is number => pid !== null);
       const [appSettings, teacherProfiles] = await Promise.all([
         getAppSettings(),
-        allTeachers.length > 0
+        teacherProfileIds.length > 0
           ? db
               .select({
                 id: profiles.id,
-                passwordHash: profiles.passwordHash,
+                hasPin: sql<boolean>`(${profiles.passwordHash} IS NOT NULL AND ${profiles.passwordHash} <> '')`,
                 activatedAt: profiles.activatedAt,
               })
               .from(profiles)
-              .where(
-                inArray(
-                  profiles.id,
-                  allTeachers
-                    .map((t) => t.profileId)
-                    .filter((pid): pid is number => pid !== null)
-                )
-              )
+              .where(inArray(profiles.id, teacherProfileIds))
           : Promise.resolve([]),
       ]);
       const pMap = new Map(teacherProfiles.map((p) => [p.id, p]));
@@ -1745,7 +1841,7 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
         [];
       for (const t of allTeachers) {
         const prof = t.profileId ? pMap.get(t.profileId) : null;
-        if (prof?.passwordHash) {
+        if (prof?.hasPin) {
           activatedTeachers++;
           if (prof.activatedAt && prof.activatedAt.getTime() >= fourteenDaysAgo) {
             recentActivations.push({
@@ -1801,6 +1897,7 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
       teacherPinStatus,
     };
 
+    setDashboardCache(dashCacheKey, payload, 20_000);
     res.json(payload);
   } catch (error) {
     console.error('Dashboard error:', error);
@@ -1811,11 +1908,14 @@ coreRouter.get('/dashboard', requireAuth, async (req: AuthRequest, res) => {
 // ================= STUDENTS =================
 coreRouter.get('/students', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const q = String(req.query.q || '').trim().toLowerCase();
+    const q = String(req.query.q || '').trim();
     const classId = Number(req.query.classId || 0);
     const gender = String(req.query.gender || 'all').toUpperCase();
     const status = String(req.query.status || 'all');
     const lite = req.query.lite === '1';
+    const includePhoto = req.query.includePhoto === '1';
+    const limitParam = req.query.limit ? Math.min(1000, Math.max(1, Number(req.query.limit))) : 0;
+    const offsetParam = req.query.offset ? Math.max(0, Number(req.query.offset)) : 0;
     const session = req.session!;
     const isAdmin = isSessionAdmin(session);
 
@@ -1841,31 +1941,101 @@ coreRouter.get('/students', requireAuth, async (req: AuthRequest, res) => {
     if (status !== 'all') {
       conditions.push(eq(students.status, status));
     }
+    if (q) {
+      const pattern = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+      conditions.push(
+        or(
+          ilike(students.fullName, pattern),
+          ilike(students.nis, pattern),
+          ilike(students.nism, pattern),
+          ilike(students.nisn, pattern)
+        )!
+      );
+    }
 
+    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
     const needHistoryMeta = isAdmin && !lite;
 
-    const [filteredStudents, allClasses, gradeStuRows, reportStuRows] = await Promise.all([
-      conditions.length > 0
-        ? db
-            .select()
-            .from(students)
-            .where(and(...conditions))
-            .orderBy(asc(students.fullName))
-        : db.select().from(students).orderBy(asc(students.fullName)),
-      db.select({ id: classes.id, name: classes.name }).from(classes),
-      needHistoryMeta
-        ? db.selectDistinct({ studentId: grades.studentId }).from(grades)
-        : Promise.resolve([] as Array<{ studentId: number }>),
-      needHistoryMeta
-        ? db
+    const studentSelectPromise = lite
+      ? (() => {
+          const base = db
             .select({
-              studentId: reportCards.studentId,
-              hasLocked: sql<boolean>`bool_or(${reportCards.isLocked})`,
+              id: students.id,
+              fullName: students.fullName,
+              nis: students.nis,
+              nism: students.nism,
+              nisn: students.nisn,
+              gender: students.gender,
+              currentClassId: students.currentClassId,
+              pesantrenClass: students.pesantrenClass,
+              generalClass: students.generalClass,
+              status: students.status,
             })
-            .from(reportCards)
-            .groupBy(reportCards.studentId)
-        : Promise.resolve([] as Array<{ studentId: number; hasLocked: boolean }>),
+            .from(students);
+          const filteredQ = whereClause ? base.where(whereClause) : base;
+          const orderedQ = filteredQ.orderBy(asc(students.fullName));
+          return limitParam > 0
+            ? orderedQ.limit(limitParam).offset(offsetParam)
+            : orderedQ;
+        })()
+      : (() => {
+          const base = db
+            .select({
+              id: students.id,
+              nis: students.nis,
+              nism: students.nism,
+              nisn: students.nisn,
+              fullName: students.fullName,
+              gender: students.gender,
+              birthPlace: students.birthPlace,
+              birthDate: students.birthDate,
+              parentName: students.parentName,
+              parentWhatsapp: students.parentWhatsapp,
+              address: students.address,
+              pesantrenClass: students.pesantrenClass,
+              generalClass: students.generalClass,
+              currentClassId: students.currentClassId,
+              status: students.status,
+              entryYear: students.entryYear,
+              ...(includePhoto ? { photoUrl: students.photoUrl } : {}),
+              isDemo: students.isDemo,
+              createdAt: students.createdAt,
+              updatedAt: students.updatedAt,
+            })
+            .from(students);
+          const filteredQ = whereClause ? base.where(whereClause) : base;
+          const orderedQ = filteredQ.orderBy(asc(students.fullName));
+          return limitParam > 0
+            ? orderedQ.limit(limitParam).offset(offsetParam)
+            : orderedQ;
+        })();
+
+    const [filteredStudents, allClasses] = await Promise.all([
+      studentSelectPromise,
+      db.select({ id: classes.id, name: classes.name }).from(classes),
     ]);
+
+    const matchedIds = filteredStudents.map((s) => s.id);
+    const [gradeStuRows, reportStuRows] =
+      needHistoryMeta && matchedIds.length > 0
+        ? await Promise.all([
+            db
+              .selectDistinct({ studentId: grades.studentId })
+              .from(grades)
+              .where(inArray(grades.studentId, matchedIds)),
+            db
+              .select({
+                studentId: reportCards.studentId,
+                hasLocked: sql<boolean>`bool_or(${reportCards.isLocked})`,
+              })
+              .from(reportCards)
+              .where(inArray(reportCards.studentId, matchedIds))
+              .groupBy(reportCards.studentId),
+          ])
+        : [
+            [] as Array<{ studentId: number }>,
+            [] as Array<{ studentId: number; hasLocked: boolean }>,
+          ];
 
     const classMap = new Map(allClasses.map((c) => [c.id, c.name]));
     const historySet = new Set<number>([
@@ -1876,21 +2046,10 @@ coreRouter.get('/students', requireAuth, async (req: AuthRequest, res) => {
       reportStuRows.filter((r) => r.hasLocked).map((r) => r.studentId)
     );
 
-    const filtered = q
-      ? filteredStudents.filter((s) => {
-          const stuNis = getStudentNis(s).toLowerCase();
-          return (
-            s.fullName.toLowerCase().includes(q) ||
-            stuNis.includes(q) ||
-            (s.nism && s.nism.toLowerCase().includes(q)) ||
-            (s.nisn && s.nisn.toLowerCase().includes(q))
-          );
-        })
-      : filteredStudents;
-
     res.json(
-      filtered.map((s) => ({
+      filteredStudents.map((s) => ({
         ...s,
+        photoUrl: includePhoto ? ((s as { photoUrl?: string | null }).photoUrl ?? null) : null,
         nis: getStudentNis(s) || null,
         gender: (s.gender === 'P' ? 'P' : 'L') as 'L' | 'P',
         currentClassName: s.currentClassId ? classMap.get(s.currentClassId) || null : null,
@@ -2700,28 +2859,62 @@ coreRouter.get('/teachers', requireAuth, requireRole(['admin']), async (_req, re
       clsRows,
       subjRows,
       codeRows,
-      sessRows,
-      gradeAuthors,
+      sessCountRows,
+      gradeEnteredIds,
+      gradeUpdatedIds,
     ] = await Promise.all([
       db.select().from(teachers).orderBy(asc(teachers.fullName)),
-      db.select().from(profiles),
-      db.select().from(userRoles),
-      db.select().from(teacherAssignments),
-      db.select().from(homeroomAssignments),
-      db.select().from(classes),
-      db.select().from(subjects),
       db
-        .select()
+        .select({
+          id: profiles.id,
+          isActive: profiles.isActive,
+          hasPin: sql<boolean>`(${profiles.passwordHash} IS NOT NULL AND ${profiles.passwordHash} <> '')`,
+          mustChangePin: profiles.mustChangePin,
+          activatedAt: profiles.activatedAt,
+          pinSetAt: profiles.pinSetAt,
+          lastLoginAt: profiles.lastLoginAt,
+        })
+        .from(profiles),
+      db.select({ profileId: userRoles.profileId, role: userRoles.role }).from(userRoles),
+      db
+        .select({
+          id: teacherAssignments.id,
+          teacherId: teacherAssignments.teacherId,
+          classId: teacherAssignments.classId,
+          subjectId: teacherAssignments.subjectId,
+        })
+        .from(teacherAssignments),
+      db
+        .select({
+          id: homeroomAssignments.id,
+          teacherId: homeroomAssignments.teacherId,
+          classId: homeroomAssignments.classId,
+        })
+        .from(homeroomAssignments),
+      db
+        .select({ id: classes.id, name: classes.name, genderGroup: classes.genderGroup })
+        .from(classes),
+      db.select({ id: subjects.id, name: subjects.name }).from(subjects),
+      db
+        .select({
+          teacherId: teacherActivationCodes.teacherId,
+          codeHint: teacherActivationCodes.codeHint,
+          expiresAt: teacherActivationCodes.expiresAt,
+          createdAt: teacherActivationCodes.createdAt,
+        })
         .from(teacherActivationCodes)
         .where(and(isNull(teacherActivationCodes.usedAt), gt(teacherActivationCodes.expiresAt, now)))
         .orderBy(desc(teacherActivationCodes.createdAt)),
       db
-        .select({ profileId: userSessions.profileId })
+        .select({
+          profileId: userSessions.profileId,
+          cnt: sql<number>`count(*)::int`,
+        })
         .from(userSessions)
-        .where(and(isNull(userSessions.revokedAt), gt(userSessions.expiresAt, now))),
-      db
-        .select({ enteredById: grades.enteredById, updatedById: grades.updatedById })
-        .from(grades),
+        .where(and(isNull(userSessions.revokedAt), gt(userSessions.expiresAt, now)))
+        .groupBy(userSessions.profileId),
+      db.selectDistinct({ id: grades.enteredById }).from(grades),
+      db.selectDistinct({ id: grades.updatedById }).from(grades),
     ]);
 
     const profMap = new Map(profRows.map((p) => [p.id, p]));
@@ -2732,20 +2925,21 @@ coreRouter.get('/teachers', requireAuth, requireRole(['admin']), async (_req, re
     for (const c of codeRows) {
       if (!latestCodeByTeacher.has(c.teacherId)) latestCodeByTeacher.set(c.teacherId, c);
     }
-    const sessCountByProfile = new Map<number, number>();
-    for (const s of sessRows) {
-      sessCountByProfile.set(s.profileId, (sessCountByProfile.get(s.profileId) || 0) + 1);
-    }
+    const sessCountByProfile = new Map<number, number>(
+      sessCountRows.map((s) => [s.profileId, Number(s.cnt) || 0])
+    );
     const gradeProfileIds = new Set<number>();
-    for (const g of gradeAuthors) {
-      if (g.enteredById) gradeProfileIds.add(g.enteredById);
-      if (g.updatedById) gradeProfileIds.add(g.updatedById);
+    for (const g of gradeEnteredIds) {
+      if (g.id) gradeProfileIds.add(g.id);
+    }
+    for (const g of gradeUpdatedIds) {
+      if (g.id) gradeProfileIds.add(g.id);
     }
 
     res.json(
       tRows.map((t) => {
         const prof = t.profileId ? profMap.get(t.profileId) : null;
-        const hasPin = Boolean(prof?.passwordHash);
+        const hasPin = Boolean(prof?.hasPin);
         const activeCode = latestCodeByTeacher.get(t.id) || null;
         let accountStatus: TeacherAccountStatus;
         if (!t.isActive || (prof && !prof.isActive)) {
@@ -2985,6 +3179,7 @@ coreRouter.post('/teachers/:id/activation-code', requireAuth, requireRole(['admi
       summary: `Membuat kode aktivasi sekali pakai untuk guru ${teacher.fullName} (berlaku ${expiryDays} hari)`,
     });
 
+    invalidateReferenceCache('public_teachers');
     res.json({
       teacherId,
       fullName: teacher.fullName,
@@ -3008,14 +3203,19 @@ coreRouter.post('/teachers/activation-codes/bulk', requireAuth, requireRole(['ad
 
     const [tRows, pRows] = await Promise.all([
       db.select().from(teachers).where(eq(teachers.isActive, true)).orderBy(asc(teachers.fullName)),
-      db.select({ id: profiles.id, passwordHash: profiles.passwordHash }).from(profiles),
+      db
+        .select({
+          id: profiles.id,
+          hasPin: sql<boolean>`(${profiles.passwordHash} IS NOT NULL AND ${profiles.passwordHash} <> '')`,
+        })
+        .from(profiles),
     ]);
     const profMap = new Map(pRows.map((p) => [p.id, p]));
 
     const targets = tRows.filter((t) => {
       if (requestedIds.length > 0) return requestedIds.includes(t.id);
       const prof = t.profileId ? profMap.get(t.profileId) : null;
-      return !prof?.passwordHash;
+      return !prof?.hasPin;
     });
 
     const now = new Date();
@@ -3058,6 +3258,7 @@ coreRouter.post('/teachers/activation-codes/bulk', requireAuth, requireRole(['ad
       summary: `Membuat ${results.length} kode aktivasi guru secara massal`,
     });
 
+    invalidateReferenceCache('public_teachers');
     res.json({ count: results.length, codes: results });
   } catch (error) {
     console.error('Bulk activation code error:', error);

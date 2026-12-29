@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
+import { APP_VERSION } from '../shared/academic.ts';
 import type { SystemHealthDTO } from '../shared/types.ts';
 import {
   Activity,
@@ -84,7 +85,7 @@ export const SettingsHealthPanel: React.FC<SettingsHealthPanelProps> = ({ onNoti
             <div className="flex items-center gap-2">
               <Activity className="w-5 h-5 text-[#0B4F35]" />
               <h3 className="text-base font-bold font-display text-[#111815]">
-                Kesehatan Sistem (v1.2.0)
+                Kesehatan Sistem (v{health?.appVersion || APP_VERSION})
               </h3>
             </div>
             <p className="text-xs text-[#55665F] mt-0.5">
@@ -148,11 +149,13 @@ export const SettingsHealthPanel: React.FC<SettingsHealthPanelProps> = ({ onNoti
                 <p className="text-xs text-[#55665F]">
                   Versi: <strong className="font-mono-num text-[#111815]">v{health.appVersion}</strong> · Mode:{' '}
                   <strong className="text-[#111815]">
-                    {health.sync.mode === 'supabase'
-                      ? 'Supabase Realtime'
-                      : health.sync.mode === 'websocket'
-                        ? 'WebSocket Lokal'
-                        : 'Sinkronisasi Standar'}
+                    {health.sync.mode === 'manual'
+                      ? 'Mode Hemat Data (Manual / On-Demand)'
+                      : health.sync.mode === 'supabase'
+                        ? 'Supabase Realtime'
+                        : health.sync.mode === 'websocket'
+                          ? 'WebSocket Lokal'
+                          : 'Polling Terjadwal'}
                   </strong>
                 </p>
               </div>

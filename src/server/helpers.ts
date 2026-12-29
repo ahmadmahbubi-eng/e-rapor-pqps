@@ -4,6 +4,7 @@ import {
   academicYears,
   classes,
   classSubjects,
+  competencyTemplates,
   gradeCategories,
   grades,
   homeroomAssignments,
@@ -27,13 +28,31 @@ import {
   normalizeClassGenderGroup,
 } from '../shared/academic.ts';
 import { getAppSettings } from './auth.ts';
+import { getReferenceCache, setReferenceCache } from './cache.ts';
 import type {
+  CompetencyTemplateDTO,
   FullReportCardDTO,
   GradeCategoryDTO,
   PromotionStatus,
   RankingMethod,
   ReportStatus,
 } from '../shared/types.ts';
+
+export async function getGradeCategoriesCached(): Promise<GradeCategoryDTO[]> {
+  const cached = getReferenceCache<GradeCategoryDTO[]>('grade_categories');
+  if (cached) return cached;
+  const rows = await db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder));
+  setReferenceCache('grade_categories', rows, 120_000);
+  return rows;
+}
+
+export async function getCompetencyTemplatesCached(): Promise<CompetencyTemplateDTO[]> {
+  const cached = getReferenceCache<CompetencyTemplateDTO[]>('competency_templates');
+  if (cached) return cached;
+  const rows = await db.select().from(competencyTemplates);
+  setReferenceCache('competency_templates', rows, 120_000);
+  return rows;
+}
 
 export async function getClassSubjectsOrdered(classId: number) {
   const csRows = await db
@@ -101,6 +120,60 @@ export async function getClassStudentsForYear(classId: number, academicYearId: n
   }));
 }
 
+export async function getClassStudentsLiteForYear(classId: number, academicYearId: number) {
+  const enrolled = await db
+    .select({
+      student: {
+        id: students.id,
+        fullName: students.fullName,
+        nis: students.nis,
+        nism: students.nism,
+        nisn: students.nisn,
+        gender: students.gender,
+        pesantrenClass: students.pesantrenClass,
+        generalClass: students.generalClass,
+        status: students.status,
+      },
+      enrollmentId: studentEnrollments.id,
+      pesantrenClass: studentEnrollments.pesantrenClass,
+      generalClass: studentEnrollments.generalClass,
+    })
+    .from(studentEnrollments)
+    .innerJoin(students, eq(studentEnrollments.studentId, students.id))
+    .where(
+      and(
+        eq(studentEnrollments.classId, classId),
+        eq(studentEnrollments.academicYearId, academicYearId)
+      )
+    )
+    .orderBy(asc(students.fullName));
+
+  if (enrolled.length > 0) return enrolled;
+
+  const direct = await db
+    .select({
+      id: students.id,
+      fullName: students.fullName,
+      nis: students.nis,
+      nism: students.nism,
+      nisn: students.nisn,
+      gender: students.gender,
+      pesantrenClass: students.pesantrenClass,
+      generalClass: students.generalClass,
+      status: students.status,
+    })
+    .from(students)
+    .where(and(eq(students.currentClassId, classId), eq(students.status, 'active')))
+    .orderBy(asc(students.fullName));
+
+  return direct.map((s) => ({
+    student: s,
+    enrollmentId: null as number | null,
+    pesantrenClass: s.pesantrenClass || 'IV (Empat)',
+    generalClass: s.generalClass || '',
+  }));
+}
+
 export async function recalculateClassAutoRankings(
   classId: number,
   semesterId: number,
@@ -109,7 +182,11 @@ export async function recalculateClassAutoRankings(
 ) {
   const [semRow, classSubjs, appSettings] = await Promise.all([
     db
-      .select()
+      .select({
+        id: semesters.id,
+        academicYearId: semesters.academicYearId,
+        number: semesters.number,
+      })
       .from(semesters)
       .where(eq(semesters.id, semesterId))
       .limit(1)
@@ -120,7 +197,7 @@ export async function recalculateClassAutoRankings(
   if (!semRow) return;
 
   const requiredSubjectIds = classSubjs.filter((s) => s.isRequired).map((s) => s.subjectId);
-  const classStudents = await getClassStudentsForYear(classId, semRow.academicYearId);
+  const classStudents = await getClassStudentsLiteForYear(classId, semRow.academicYearId);
   const studentIds = classStudents.map((s) => s.student.id);
   if (studentIds.length === 0) return;
 
@@ -377,7 +454,7 @@ export async function buildFullReportCard(
     db.select().from(students).where(eq(students.id, studentId)).limit(1).then((r) => r[0]),
     db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1).then((r) => r[0]),
     getAppSettings(),
-    db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
+    getGradeCategoriesCached(),
     db.select().from(grades).where(and(eq(grades.studentId, studentId), eq(grades.semesterId, semesterId))),
     db
       .select()
@@ -600,10 +677,6 @@ export async function buildBulkFullReportCards(
     yearRows,
     stuRows,
     enrRows,
-    clsRows,
-    haRows,
-    tRows,
-    csRows,
     subjRows,
     gradeRows,
     rankRows,
@@ -624,10 +697,6 @@ export async function buildBulkFullReportCards(
           eq(studentEnrollments.academicYearId, semRow.academicYearId)
         )
       ),
-    db.select().from(classes),
-    db.select().from(homeroomAssignments).where(eq(homeroomAssignments.academicYearId, semRow.academicYearId)),
-    db.select().from(teachers),
-    db.select().from(classSubjects).orderBy(asc(classSubjects.displayOrder)),
     db.select().from(subjects).where(eq(subjects.isActive, true)).orderBy(asc(subjects.displayOrder)),
     db
       .select()
@@ -656,12 +725,55 @@ export async function buildBulkFullReportCards(
       .select()
       .from(reportCards)
       .where(and(eq(reportCards.semesterId, semesterId), inArray(reportCards.studentId, studentIds))),
-    db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
+    getGradeCategoriesCached(),
     getAppSettings(),
   ]);
 
   const yearRow = yearRows[0];
   if (!yearRow) return [];
+
+  const neededClassIds = Array.from(
+    new Set<number>(
+      [
+        ...enrRows.map((e) => e.classId),
+        ...stuRows.map((s) => s.currentClassId),
+      ].filter((id): id is number => Boolean(id))
+    )
+  );
+
+  const [clsRows, haRows, csRows] =
+    neededClassIds.length > 0
+      ? await Promise.all([
+          db.select().from(classes).where(inArray(classes.id, neededClassIds)),
+          db
+            .select({ classId: homeroomAssignments.classId, teacherId: homeroomAssignments.teacherId })
+            .from(homeroomAssignments)
+            .where(
+              and(
+                eq(homeroomAssignments.academicYearId, semRow.academicYearId),
+                inArray(homeroomAssignments.classId, neededClassIds)
+              )
+            ),
+          db
+            .select({
+              classId: classSubjects.classId,
+              subjectId: classSubjects.subjectId,
+              displayOrder: classSubjects.displayOrder,
+            })
+            .from(classSubjects)
+            .where(inArray(classSubjects.classId, neededClassIds))
+            .orderBy(asc(classSubjects.displayOrder)),
+        ])
+      : [[], [], []];
+
+  const neededTeacherIds = Array.from(new Set(haRows.map((h) => h.teacherId)));
+  const tRows =
+    neededTeacherIds.length > 0
+      ? await db
+          .select({ id: teachers.id, fullName: teachers.fullName, title: teachers.title })
+          .from(teachers)
+          .where(inArray(teachers.id, neededTeacherIds))
+      : [];
 
   const stuMap = new Map(stuRows.map((s) => [s.id, s]));
   const enrMap = new Map(enrRows.map((e) => [e.studentId, e]));
@@ -673,15 +785,18 @@ export async function buildBulkFullReportCards(
   const promoMap = new Map(promoRows.map((p) => [p.studentId, p]));
   const rcMap = new Map(rcRows.map((r) => [r.studentId, r]));
 
-  // Load frozen snapshots for locked report cards so finalized reports remain 100% immutable
+  // Load ONLY the latest frozen snapshot per locked report card using SQL DISTINCT ON (avoids transferring old snapshot blobs!)
   const lockedRcIds = rcRows.filter((r) => r.isLocked).map((r) => r.id);
   const frozenByRcId = new Map<number, FullReportCardDTO>();
   if (lockedRcIds.length > 0) {
     const verRows = await db
-      .select()
+      .selectDistinctOn([reportVersions.reportCardId], {
+        reportCardId: reportVersions.reportCardId,
+        snapshotJson: reportVersions.snapshotJson,
+      })
       .from(reportVersions)
       .where(inArray(reportVersions.reportCardId, lockedRcIds))
-      .orderBy(desc(reportVersions.versionNumber));
+      .orderBy(reportVersions.reportCardId, desc(reportVersions.versionNumber));
     for (const vr of verRows) {
       if (frozenByRcId.has(vr.reportCardId)) continue;
       try {

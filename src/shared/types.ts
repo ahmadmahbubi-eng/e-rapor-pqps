@@ -73,6 +73,7 @@ export interface AppSettings {
   allowAutoLockOnFinalize: boolean;
   sessionDurationDays: number;
   teacherPinActivationOpen?: boolean;
+  lowDataMode?: boolean;
 }
 
 export interface ReportConfigVersionDTO {
@@ -168,7 +169,7 @@ export interface SystemHealthDTO {
     nodeVersion: string;
   };
   sync: {
-    mode: 'supabase' | 'websocket' | 'polling';
+    mode: 'manual' | 'supabase' | 'websocket' | 'polling';
     configured: boolean;
   };
   auth: {

@@ -5,6 +5,7 @@ import {
   invalidateSessionCache,
   invalidateSettingsCache,
 } from './auth.ts';
+import { invalidateAllServerCaches, invalidateDashboardCache } from './cache.ts';
 import type { RoleType, UserSession } from '../shared/types.ts';
 
 export interface RealtimeEvent {
@@ -21,7 +22,8 @@ export interface RealtimeEvent {
 }
 
 export interface ClientRealtimeConfig {
-  mode: 'supabase' | 'websocket' | 'polling';
+  mode: 'manual' | 'supabase' | 'websocket' | 'polling';
+  lowDataMode?: boolean;
   supabaseUrl?: string;
   supabaseAnonKey?: string;
   channels: string[];
@@ -70,8 +72,17 @@ function teacherChannel(classId: number, subjectId: number): string {
  */
 export function getAllowedRealtimeConfigForSession(
   session: UserSession,
-  activeRole: RoleType
+  activeRole: RoleType,
+  lowDataMode = true
 ): ClientRealtimeConfig {
+  if (lowDataMode) {
+    return {
+      mode: 'manual',
+      lowDataMode: true,
+      channels: [],
+    };
+  }
+
   const channels = new Set<string>();
   channels.add(globalChannel());
 
@@ -94,6 +105,7 @@ export function getAllowedRealtimeConfigForSession(
   if (sb.enabledForClient) {
     return {
       mode: 'supabase',
+      lowDataMode: false,
       supabaseUrl: sb.url,
       supabaseAnonKey: sb.anonKey,
       channels: Array.from(channels),
@@ -103,12 +115,14 @@ export function getAllowedRealtimeConfigForSession(
   if (process.env.VERCEL === '1') {
     return {
       mode: 'polling',
+      lowDataMode: false,
       channels: [],
     };
   }
 
   return {
     mode: 'websocket',
+    lowDataMode: false,
     channels: Array.from(channels),
   };
 }
@@ -197,8 +211,13 @@ export async function broadcastEvent(
   if (type === 'data:changed') {
     invalidateSessionCache();
     invalidateSettingsCache();
+    invalidateAllServerCaches();
   } else if (type === 'settings:updated') {
     invalidateSettingsCache();
+    invalidateAllServerCaches();
+  } else {
+    // grade:updated, ranking:updated, report:updated, promotion:updated
+    invalidateDashboardCache();
   }
   const timestamp = new Date().toISOString();
 

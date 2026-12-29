@@ -105,6 +105,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   allowAutoLockOnFinalize: true,
   sessionDurationDays: 30,
   teacherPinActivationOpen: true,
+  lowDataMode: true,
 };
 
 export function getStudentNis(student: {

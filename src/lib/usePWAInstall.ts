@@ -141,7 +141,8 @@ export function useOnlineStatus() {
 }
 
 interface RealtimeConfig {
-  mode: 'supabase' | 'websocket' | 'polling';
+  mode: 'manual' | 'supabase' | 'websocket' | 'polling';
+  lowDataMode?: boolean;
   supabaseUrl?: string;
   supabaseAnonKey?: string;
   channel?: string;
@@ -151,13 +152,16 @@ interface RealtimeConfig {
 export function useRealtimeSync(
   enabled: boolean,
   activeRole: RoleType | undefined,
-  onEvent: (event: { type: string; payload?: Record<string, unknown> }) => void
+  onEvent: (event: { type: string; payload?: Record<string, unknown> }) => void,
+  lowDataMode = true
 ) {
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
 
   useEffect(() => {
-    if (!enabled) return;
+    // Low Data Mode (default ON): zero automatic polling, zero background realtime network calls.
+    // Data refreshes on page open, after saving, or when user presses the Refresh button.
+    if (!enabled || lowDataMode) return;
 
     let closed = false;
     let ws: WebSocket | null = null;
@@ -165,20 +169,50 @@ export function useRealtimeSync(
     const supabaseChannels: RealtimeChannel[] = [];
     let pollTimer: number | null = null;
     let reconnectTimer: number | null = null;
+    let pollingActive = false;
 
     const triggerDebouncedEvent = (type: string, payload?: Record<string, unknown>) => {
       if (closed) return;
       onEventRef.current({ type, payload });
     };
 
+    const stopPolling = () => {
+      if (pollTimer) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
     const startPollingFallback = () => {
-      if (pollTimer) window.clearInterval(pollTimer);
+      pollingActive = true;
+      stopPolling();
+      if (document.visibilityState !== 'visible' || !navigator.onLine) return;
       pollTimer = window.setInterval(() => {
         if (document.visibilityState === 'visible' && navigator.onLine) {
           triggerDebouncedEvent('sync:poll', {});
         }
-      }, 90000);
+      }, 180000);
     };
+
+    const handleVisibilityChange = () => {
+      if (closed) return;
+      if (document.visibilityState !== 'visible') {
+        stopPolling();
+      } else if (pollingActive && navigator.onLine) {
+        startPollingFallback();
+      }
+    };
+
+    const handleOffline = () => stopPolling();
+    const handleOnline = () => {
+      if (!closed && pollingActive && document.visibilityState === 'visible') {
+        startPollingFallback();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
 
     const connectWebSocket = () => {
       if (closed) return;
@@ -196,8 +230,8 @@ export function useRealtimeSync(
           }
         };
         ws.onclose = () => {
-          if (!closed) {
-            reconnectTimer = window.setTimeout(connectWebSocket, 5000);
+          if (!closed && document.visibilityState === 'visible') {
+            reconnectTimer = window.setTimeout(connectWebSocket, 10000);
           }
         };
         ws.onerror = () => {
@@ -210,7 +244,7 @@ export function useRealtimeSync(
 
     apiRequest<RealtimeConfig>('/realtime/config')
       .then(async (cfg) => {
-        if (closed) return;
+        if (closed || cfg?.mode === 'manual' || cfg?.lowDataMode) return;
         const channelsToJoin =
           Array.isArray(cfg?.channels) && cfg.channels.length > 0
             ? cfg.channels
@@ -239,8 +273,7 @@ export function useRealtimeSync(
               .subscribe();
             supabaseChannels.push(ch);
           }
-
-          startPollingFallback();
+          // Do NOT run duplicate polling alongside Supabase Realtime
         } else if (cfg?.mode === 'websocket') {
           connectWebSocket();
         } else {
@@ -248,13 +281,16 @@ export function useRealtimeSync(
         }
       })
       .catch(() => {
-        if (!closed) startPollingFallback();
+        // Stay silent in low-bandwidth mode instead of aggressive polling
       });
 
     return () => {
       closed = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      if (pollTimer) window.clearInterval(pollTimer);
+      stopPolling();
       ws?.close();
       if (supabaseClient) {
         for (const ch of supabaseChannels) {
@@ -262,5 +298,5 @@ export function useRealtimeSync(
         }
       }
     };
-  }, [enabled, activeRole]);
+  }, [enabled, activeRole, lowDataMode]);
 }

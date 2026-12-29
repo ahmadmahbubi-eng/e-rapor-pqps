@@ -63,25 +63,41 @@ export function ensureCoreSetup(): Promise<void> {
 }
 
 async function ensureAdditiveV130Schema() {
-  // 100% aditif & idempoten — cek information_schema dulu agar aman pada role DB non-owner
+  // 100% aditif & idempoten — 1 query tunggal ke information_schema agar cold start sangat ringan
   try {
-    const colCheck = await db.execute(sql`
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'teachers' AND column_name = 'allow_pin_setup'
-      LIMIT 1
+    const checkRes = await db.execute(sql`
+      SELECT
+        EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'teachers' AND column_name = 'allow_pin_setup'
+        ) AS has_allow_pin,
+        EXISTS (
+          SELECT 1 FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_name = 'system_backups'
+        ) AS has_system_backups,
+        EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'students' AND column_name = 'general_class'
+        ) AS has_stu_general,
+        EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'student_enrollments' AND column_name = 'general_class'
+        ) AS has_enr_general
     `);
-    if (colCheck.rows.length === 0) {
+    const row = (checkRes.rows?.[0] || {}) as {
+      has_allow_pin?: boolean;
+      has_system_backups?: boolean;
+      has_stu_general?: boolean;
+      has_enr_general?: boolean;
+    };
+
+    if (!row.has_allow_pin) {
       await db.execute(
         sql`ALTER TABLE teachers ADD COLUMN IF NOT EXISTS allow_pin_setup BOOLEAN NOT NULL DEFAULT TRUE`
       );
     }
 
-    const tblCheck = await db.execute(sql`
-      SELECT 1 FROM information_schema.tables
-      WHERE table_schema = 'public' AND table_name = 'system_backups'
-      LIMIT 1
-    `);
-    if (tblCheck.rows.length === 0) {
+    if (!row.has_system_backups) {
       await db.execute(sql`
         CREATE TABLE IF NOT EXISTS system_backups (
           id SERIAL PRIMARY KEY,
@@ -104,23 +120,13 @@ async function ensureAdditiveV130Schema() {
       );
     }
 
-    const genColCheck = await db.execute(sql`
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'students' AND column_name = 'general_class'
-      LIMIT 1
-    `);
-    if (genColCheck.rows.length === 0) {
+    if (!row.has_stu_general) {
       await db.execute(
         sql`ALTER TABLE students ADD COLUMN IF NOT EXISTS general_class TEXT DEFAULT ''`
       );
     }
 
-    const enrGenColCheck = await db.execute(sql`
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'student_enrollments' AND column_name = 'general_class'
-      LIMIT 1
-    `);
-    if (enrGenColCheck.rows.length === 0) {
+    if (!row.has_enr_general) {
       await db.execute(
         sql`ALTER TABLE student_enrollments ADD COLUMN IF NOT EXISTS general_class TEXT DEFAULT ''`
       );
@@ -289,10 +295,39 @@ export async function ensureCombinedClassesMerged() {
   const mergedTargets: Array<{ keepClassId: number; academicYearId: number; name: string }> = [];
 
   try {
+    // Fast pre-check outside transaction: skip advisory lock & extra queries if already clean
+    const quickClasses = await db
+      .select({
+        id: classes.id,
+        name: classes.name,
+        genderGroup: classes.genderGroup,
+        academicYearId: classes.academicYearId,
+      })
+      .from(classes);
+    const quickCombined = quickClasses.filter((c) => isCombinedClassName(c.name));
+    if (quickCombined.length === 0) return;
+    const quickGroups = new Map<string, number>();
+    let needsAction = false;
+    for (const c of quickCombined) {
+      if ((c.genderGroup || '').toUpperCase() !== 'LP') needsAction = true;
+      const key = `${c.academicYearId}::${c.name.trim().toLowerCase()}`;
+      const nextCnt = (quickGroups.get(key) || 0) + 1;
+      quickGroups.set(key, nextCnt);
+      if (nextCnt > 1) needsAction = true;
+    }
+    if (!needsAction) return;
+
     await db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(73920133)`);
 
-      const allClasses = await tx.select().from(classes);
+      const allClasses = await tx
+        .select({
+          id: classes.id,
+          name: classes.name,
+          genderGroup: classes.genderGroup,
+          academicYearId: classes.academicYearId,
+        })
+        .from(classes);
       const combinedClasses = allClasses.filter((c) => isCombinedClassName(c.name));
       if (combinedClasses.length === 0) return;
 

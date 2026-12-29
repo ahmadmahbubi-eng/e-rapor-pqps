@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { Router } from 'express';
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   academicYears,
@@ -57,7 +57,10 @@ import {
   buildBulkFullReportCards,
   buildFullReportCard,
   getClassStudentsForYear,
+  getClassStudentsLiteForYear,
   getClassSubjectsOrdered,
+  getCompetencyTemplatesCached,
+  getGradeCategoriesCached,
   recalculateClassAutoRankings,
 } from './helpers.ts';
 import { broadcastEvent } from './realtime.ts';
@@ -104,25 +107,32 @@ academicRouter.get('/grades', requireAuth, async (req: AuthRequest, res) => {
 
     if (!semesterId) return res.status(400).json({ error: 'semesterId wajib disertakan.' });
 
+    const session = req.session!;
+    const isAdmin = isSessionAdmin(session);
     const conditions = [eq(grades.semesterId, semesterId)];
     if (classId) conditions.push(eq(grades.classId, classId));
     if (subjectId) conditions.push(eq(grades.subjectId, subjectId));
     if (studentId) conditions.push(eq(grades.studentId, studentId));
 
-    const rows = await db
+    // Push RBAC scope directly into SQL so Neon never transfers grades from other classes/subjects
+    if (!isAdmin) {
+      const scopeClauses = [];
+      if (session.homeroomClassIds.length > 0) {
+        scopeClauses.push(inArray(grades.classId, session.homeroomClassIds));
+      }
+      for (const a of session.teacherAssignments) {
+        scopeClauses.push(and(eq(grades.classId, a.classId), eq(grades.subjectId, a.subjectId)));
+      }
+      if (scopeClauses.length === 0) {
+        return res.json([]);
+      }
+      conditions.push(or(...scopeClauses)!);
+    }
+
+    const scoped = await db
       .select()
       .from(grades)
       .where(and(...conditions));
-
-    // Enforce teacher/homeroom scoping on reads
-    const session = req.session!;
-    const scoped = rows.filter((g) => {
-      if (isSessionAdmin(session)) return true;
-      if (session.homeroomClassIds.includes(g.classId)) return true;
-      return session.teacherAssignments.some(
-        (a) => a.classId === g.classId && a.subjectId === g.subjectId
-      );
-    });
 
     const updaterIds = Array.from(
       new Set(scoped.map((g) => g.updatedById).filter((id): id is number => Boolean(id)))
@@ -186,7 +196,15 @@ academicRouter.post('/grades', requireAuth, async (req: AuthRequest, res) => {
     }
 
     const [semRows, rcRows, existingRows, cats, tpls, subjRow] = await Promise.all([
-      db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1),
+      db
+        .select({
+          id: semesters.id,
+          academicYearId: semesters.academicYearId,
+          isGradingOpen: semesters.isGradingOpen,
+        })
+        .from(semesters)
+        .where(eq(semesters.id, semesterId))
+        .limit(1),
       db
         .select({ isLocked: reportCards.isLocked, finalizedAt: reportCards.finalizedAt })
         .from(reportCards)
@@ -203,8 +221,8 @@ academicRouter.post('/grades', requireAuth, async (req: AuthRequest, res) => {
           )
         )
         .limit(1),
-      db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
-      db.select().from(competencyTemplates),
+      getGradeCategoriesCached(),
+      getCompetencyTemplatesCached(),
       db.select({ id: subjects.id, name: subjects.name }).from(subjects).where(eq(subjects.id, subjectId)).limit(1),
     ]);
 
@@ -385,9 +403,9 @@ academicRouter.post('/grades/batch', requireAuth, async (req: AuthRequest, res) 
     }
 
     const [cats, tpls, subjRow] = await Promise.all([
-      db.select().from(gradeCategories).orderBy(asc(gradeCategories.sortOrder)),
-      db.select().from(competencyTemplates),
-      db.select().from(subjects).where(eq(subjects.id, subjectId)).limit(1),
+      getGradeCategoriesCached(),
+      getCompetencyTemplatesCached(),
+      db.select({ id: subjects.id, name: subjects.name }).from(subjects).where(eq(subjects.id, subjectId)).limit(1),
     ]);
 
     const classMemberIds = !isAdminLikeRole(req.activeRole)
@@ -568,11 +586,19 @@ academicRouter.get('/rankings', requireAuth, async (req: AuthRequest, res) => {
       return res.status(403).json({ error: 'Hanya Wali Kelas atau Admin yang dapat mengakses ranking kelas ini.' });
     }
 
-    const semRow = (await db.select().from(semesters).where(eq(semesters.id, semesterId)).limit(1))[0];
+    const semRow = (
+      await db
+        .select({ id: semesters.id, academicYearId: semesters.academicYearId })
+        .from(semesters)
+        .where(eq(semesters.id, semesterId))
+        .limit(1)
+    )[0];
     if (!semRow) return res.status(404).json({ error: 'Semester tidak ditemukan.' });
 
-    const classStudents = await getClassStudentsForYear(classId, semRow.academicYearId);
-    const classSubjs = await getClassSubjectsOrdered(classId);
+    const [classStudents, classSubjs] = await Promise.all([
+      getClassStudentsLiteForYear(classId, semRow.academicYearId),
+      getClassSubjectsOrdered(classId),
+    ]);
     const requiredIds = classSubjs.filter((s) => s.isRequired).map((s) => s.subjectId);
     const studentIds = classStudents.map((s) => s.student.id);
 
@@ -581,12 +607,25 @@ academicRouter.get('/rankings', requireAuth, async (req: AuthRequest, res) => {
         .select()
         .from(rankings)
         .where(and(eq(rankings.classId, classId), eq(rankings.semesterId, semesterId))),
+      // Narrow select: omit competencyText & advice (saves ~90% DB transfer!)
       studentIds.length > 0
         ? db
-            .select()
+            .select({
+              studentId: grades.studentId,
+              subjectId: grades.subjectId,
+              score: grades.score,
+              isNotApplicable: grades.isNotApplicable,
+            })
             .from(grades)
             .where(and(eq(grades.semesterId, semesterId), inArray(grades.studentId, studentIds)))
-        : Promise.resolve([]),
+        : Promise.resolve(
+            [] as Array<{
+              studentId: number;
+              subjectId: number;
+              score: number | null;
+              isNotApplicable: boolean;
+            }>
+          ),
     ]);
 
     const rankMap = new Map(rankRows.map((r) => [r.studentId, r]));
@@ -1254,27 +1293,104 @@ academicRouter.get('/reports', requireAuth, async (req: AuthRequest, res) => {
       targetClasses = targetClasses.filter((c) => classMatchesGenderTab(c.genderGroup, genderFilter));
     }
 
-    const [rcRows, rankRows, noteRows, promoRows, verRows] = await Promise.all([
-      db.select().from(reportCards).where(eq(reportCards.semesterId, semesterId)),
-      db.select().from(rankings).where(eq(rankings.semesterId, semesterId)),
-      db.select().from(homeroomNotes).where(eq(homeroomNotes.semesterId, semesterId)),
-      db.select().from(promotionDecisions).where(eq(promotionDecisions.semesterId, semesterId)),
-      db.select({ reportCardId: reportVersions.reportCardId }).from(reportVersions),
+    if (targetClasses.length === 0) {
+      return res.json([]);
+    }
+
+    // Load students & subject counts ONLY for target classes first so all downstream queries are strictly scoped in SQL
+    const classDataList = await Promise.all(
+      targetClasses.map(async (cls) => {
+        const [classStudents, classSubjs] = await Promise.all([
+          getClassStudentsLiteForYear(cls.id, sem.academicYearId),
+          getClassSubjectsOrdered(cls.id),
+        ]);
+        return { cls, classStudents, classSubjCount: classSubjs.length };
+      })
+    );
+
+    const targetStudentIds = Array.from(
+      new Set<number>(
+        classDataList.flatMap((item) => item.classStudents.map((s) => s.student.id))
+      )
+    );
+    if (targetStudentIds.length === 0) {
+      return res.json([]);
+    }
+
+    const [rcRows, rankRows, noteRows, promoRows] = await Promise.all([
+      db
+        .select({
+          id: reportCards.id,
+          studentId: reportCards.studentId,
+          status: reportCards.status,
+          averageScore: reportCards.averageScore,
+          completedSubjects: reportCards.completedSubjects,
+          totalSubjects: reportCards.totalSubjects,
+          isLocked: reportCards.isLocked,
+          needsReverification: reportCards.needsReverification,
+          finalizedAt: reportCards.finalizedAt,
+        })
+        .from(reportCards)
+        .where(and(eq(reportCards.semesterId, semesterId), inArray(reportCards.studentId, targetStudentIds))),
+      db
+        .select({
+          studentId: rankings.studentId,
+          averageScore: rankings.averageScore,
+          autoRank: rankings.autoRank,
+          officialRank: rankings.officialRank,
+          totalParticipants: rankings.totalParticipants,
+          method: rankings.method,
+        })
+        .from(rankings)
+        .where(and(eq(rankings.semesterId, semesterId), inArray(rankings.studentId, targetStudentIds))),
+      db
+        .select({
+          studentId: homeroomNotes.studentId,
+          noteText: homeroomNotes.noteText,
+        })
+        .from(homeroomNotes)
+        .where(and(eq(homeroomNotes.semesterId, semesterId), inArray(homeroomNotes.studentId, targetStudentIds))),
+      sem.number === 2
+        ? db
+            .select({
+              studentId: promotionDecisions.studentId,
+              status: promotionDecisions.status,
+              targetClassName: promotionDecisions.targetClassName,
+            })
+            .from(promotionDecisions)
+            .where(
+              and(
+                eq(promotionDecisions.semesterId, semesterId),
+                inArray(promotionDecisions.studentId, targetStudentIds)
+              )
+            )
+        : Promise.resolve(
+            [] as Array<{ studentId: number; status: string; targetClassName: string | null }>
+          ),
     ]);
+
+    // Aggregate version counts in SQL ONLY for the matched report card IDs (never scan entire report_versions table!)
+    const rcIds = rcRows.map((r) => r.id);
+    const verCountRows =
+      rcIds.length > 0
+        ? await db
+            .select({
+              reportCardId: reportVersions.reportCardId,
+              cnt: sql<number>`count(*)::int`,
+            })
+            .from(reportVersions)
+            .where(inArray(reportVersions.reportCardId, rcIds))
+            .groupBy(reportVersions.reportCardId)
+        : [];
 
     const rcMap = new Map(rcRows.map((r) => [r.studentId, r]));
     const rankMap = new Map(rankRows.map((r) => [r.studentId, r]));
     const noteMap = new Map(noteRows.map((n) => [n.studentId, n]));
     const promoMap = new Map(promoRows.map((p) => [p.studentId, p]));
-    const verCount = new Map<number, number>();
-    for (const v of verRows) {
-      verCount.set(v.reportCardId, (verCount.get(v.reportCardId) || 0) + 1);
-    }
+    const verCount = new Map(verCountRows.map((v) => [v.reportCardId, Number(v.cnt) || 0]));
 
     const results = [];
-    for (const cls of targetClasses) {
-      const classStudents = await getClassStudentsForYear(cls.id, sem.academicYearId);
-      const classSubjs = await getClassSubjectsOrdered(cls.id);
+    for (const { cls, classStudents, classSubjCount } of classDataList) {
       const clsGender = normalizeClassGenderGroup(cls.genderGroup);
       for (const { student, pesantrenClass, generalClass } of classStudents) {
         if ((genderFilter === 'L' || genderFilter === 'P') && (!classId || clsGender !== 'LP')) {
@@ -1314,7 +1430,7 @@ academicRouter.get('/reports', requireAuth, async (req: AuthRequest, res) => {
           status,
           averageScore: rc?.averageScore ?? rk?.averageScore ?? null,
           completedSubjects: rc?.completedSubjects ?? 0,
-          totalSubjects: rc?.totalSubjects || classSubjs.length,
+          totalSubjects: rc?.totalSubjects || classSubjCount,
           autoRank: rk?.autoRank ?? null,
           officialRank: rk?.officialRank ?? null,
           totalParticipants: rk?.totalParticipants ?? 0,
@@ -1561,17 +1677,22 @@ academicRouter.post('/reports/finalize', requireAuth, async (req: AuthRequest, r
           .returning()
       )[0];
 
-      // Save immutable report version snapshot
-      const prevVers = await db
-        .select()
-        .from(reportVersions)
-        .where(eq(reportVersions.reportCardId, savedRC.id));
+      // Save immutable report version snapshot (query MAX version number instead of pulling all old snapshot JSON blobs!)
+      const maxVerRow = (
+        await db
+          .select({
+            maxVer: sql<number>`COALESCE(MAX(${reportVersions.versionNumber}), 0)::int`,
+          })
+          .from(reportVersions)
+          .where(eq(reportVersions.reportCardId, savedRC.id))
+      )[0];
+      const nextVer = (Number(maxVerRow?.maxVer) || 0) + 1;
       await db.insert(reportVersions).values({
         reportCardId: savedRC.id,
-        versionNumber: prevVers.length + 1,
+        versionNumber: nextVer,
         snapshotJson: JSON.stringify(full),
         createdById: req.session!.profileId,
-        note: `Finalisasi versi ${prevVers.length + 1} oleh ${req.session!.fullName}`,
+        note: `Finalisasi versi ${nextVer} oleh ${req.session!.fullName}`,
       });
 
       finalized.push(sid);
@@ -1662,21 +1783,68 @@ academicRouter.post('/reports/unlock', requireAuth, requireRole(['admin']), asyn
 // ================= SETTINGS, TEMPLATES, AUDIT LOGS, DEMO & BACKUP =================
 academicRouter.get('/audit-logs', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
   try {
-    const limit = Math.min(200, Number(req.query.limit || 80));
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit || 80)));
+    const offset = Math.max(0, Number(req.query.offset || 0));
     const entityType = String(req.query.entityType || 'all');
-    const rows =
-      entityType !== 'all'
-        ? await db
-            .select()
-            .from(auditLogs)
-            .where(eq(auditLogs.entityType, entityType))
-            .orderBy(desc(auditLogs.createdAt))
-            .limit(limit)
-        : await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(limit);
+    const includeDiff = String(req.query.includeDiff || '0') === '1';
+
+    const whereClause = entityType !== 'all' ? eq(auditLogs.entityType, entityType) : undefined;
+
+    if (includeDiff) {
+      const base = db
+        .select({
+          id: auditLogs.id,
+          actorName: auditLogs.actorName,
+          actorRole: auditLogs.actorRole,
+          action: auditLogs.action,
+          entityType: auditLogs.entityType,
+          entityId: auditLogs.entityId,
+          summary: auditLogs.summary,
+          oldValueJson: auditLogs.oldValueJson,
+          newValueJson: auditLogs.newValueJson,
+          reason: auditLogs.reason,
+          createdAt: auditLogs.createdAt,
+        })
+        .from(auditLogs);
+      const rows = await (whereClause ? base.where(whereClause) : base)
+        .orderBy(desc(auditLogs.createdAt))
+        .limit(limit)
+        .offset(offset);
+      return res.json(
+        rows.map((r) => ({
+          ...r,
+          oldValueJson: r.oldValueJson ?? null,
+          newValueJson: r.newValueJson ?? null,
+          entityId: r.entityId || '',
+          reason: r.reason || '',
+          createdAt: r.createdAt.toISOString(),
+        }))
+      );
+    }
+
+    const baseLite = db
+      .select({
+        id: auditLogs.id,
+        actorName: auditLogs.actorName,
+        actorRole: auditLogs.actorRole,
+        action: auditLogs.action,
+        entityType: auditLogs.entityType,
+        entityId: auditLogs.entityId,
+        summary: auditLogs.summary,
+        reason: auditLogs.reason,
+        createdAt: auditLogs.createdAt,
+      })
+      .from(auditLogs);
+    const rows = await (whereClause ? baseLite.where(whereClause) : baseLite)
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(limit)
+      .offset(offset);
 
     res.json(
       rows.map((r) => ({
         ...r,
+        oldValueJson: null,
+        newValueJson: null,
         entityId: r.entityId || '',
         reason: r.reason || '',
         createdAt: r.createdAt.toISOString(),
@@ -1961,12 +2129,12 @@ academicRouter.post('/backup/restore', requireAuth, requireRole(['super_admin'])
       backupChecksumShort = backup.checksum.slice(0, 12);
     }
 
-    // Record pre-restore safety snapshot metadata before mutating any rows
+    // Record pre-restore safety snapshot metadata before mutating any rows (using SQL COUNT aggregates)
     const [preStu, preGrd, preRc, preTea] = await Promise.all([
-      db.select({ id: students.id }).from(students),
-      db.select({ id: grades.id }).from(grades),
-      db.select({ id: reportCards.id }).from(reportCards),
-      db.select({ id: teachers.id }).from(teachers),
+      db.select({ cnt: sql<number>`count(*)::int` }).from(students),
+      db.select({ cnt: sql<number>`count(*)::int` }).from(grades),
+      db.select({ cnt: sql<number>`count(*)::int` }).from(reportCards),
+      db.select({ cnt: sql<number>`count(*)::int` }).from(teachers),
     ]);
     await appendBackupHistory({
       type: 'pre_restore_snapshot',
@@ -1974,10 +2142,10 @@ academicRouter.post('/backup/restore', requireAuth, requireRole(['super_admin'])
       schemaVersion: '1.2',
       checksumShort: backupChecksumShort,
       counts: {
-        students: preStu.length,
-        grades: preGrd.length,
-        reportCards: preRc.length,
-        teachers: preTea.length,
+        students: Number(preStu[0]?.cnt || 0),
+        grades: Number(preGrd[0]?.cnt || 0),
+        reportCards: Number(preRc[0]?.cnt || 0),
+        teachers: Number(preTea[0]?.cnt || 0),
       },
       note: 'Catatan kondisi sebelum pemulihan data oleh Super Admin',
     }, req.session!.profileId);

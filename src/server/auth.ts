@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { eq, and, asc, isNull, gt, inArray } from 'drizzle-orm';
+import { eq, and, asc, isNull, gt, inArray, notInArray } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   profiles,
@@ -261,17 +261,33 @@ export async function createServerSession(params: {
 }
 
 // Short-TTL in-memory caches (safe for serverless & local server; invalidated immediately on mutations)
-const SESSION_CACHE_TTL_MS = 20_000;
-const SETTINGS_CACHE_TTL_MS = 30_000;
+const SESSION_CACHE_TTL_MS = 60_000;
+const SESSION_VALIDITY_CACHE_TTL_MS = 30_000;
+const SETTINGS_CACHE_TTL_MS = 120_000;
 
 const userSessionCache = new Map<number, { value: UserSession | null; expiresAt: number }>();
+const sessionValidityCache = new Map<string, { profileId: number; expiresAt: number }>();
 let appSettingsCache: { value: AppSettings; expiresAt: number } | null = null;
+
+function evictSessionValidityByProfile(profileId?: number): void {
+  if (typeof profileId !== 'number') {
+    sessionValidityCache.clear();
+    return;
+  }
+  for (const [sid, entry] of sessionValidityCache.entries()) {
+    if (entry.profileId === profileId) {
+      sessionValidityCache.delete(sid);
+    }
+  }
+}
 
 export function invalidateSessionCache(profileId?: number): void {
   if (typeof profileId === 'number') {
     userSessionCache.delete(profileId);
+    evictSessionValidityByProfile(profileId);
   } else {
     userSessionCache.clear();
+    sessionValidityCache.clear();
   }
 }
 
@@ -281,6 +297,7 @@ export function invalidateSettingsCache(): void {
 
 export async function revokeSessionById(sessionId: string): Promise<void> {
   if (!sessionId) return;
+  sessionValidityCache.delete(sessionId);
   await db
     .update(userSessions)
     .set({ revokedAt: new Date() })
@@ -298,7 +315,10 @@ export async function revokeAllProfileSessions(profileId: number): Promise<void>
 export async function revokeAllProfileSessionsBulk(profileIds: number[]): Promise<void> {
   const uniqueIds = Array.from(new Set(profileIds.filter((id) => Number.isInteger(id) && id > 0)));
   if (uniqueIds.length === 0) return;
-  for (const id of uniqueIds) userSessionCache.delete(id);
+  for (const id of uniqueIds) {
+    userSessionCache.delete(id);
+    evictSessionValidityByProfile(id);
+  }
   const now = new Date();
   for (let i = 0; i < uniqueIds.length; i += 200) {
     const chunk = uniqueIds.slice(i, i + 200);
@@ -352,9 +372,25 @@ export async function buildUserSession(
   }
 
   const [profileRows, roleRows, teacherRows, activeYears] = await Promise.all([
-    db.select().from(profiles).where(eq(profiles.id, profileId)).limit(1),
-    db.select().from(userRoles).where(eq(userRoles.profileId, profileId)),
-    db.select().from(teachers).where(eq(teachers.profileId, profileId)).limit(1),
+    db
+      .select({
+        id: profiles.id,
+        uid: profiles.uid,
+        username: profiles.username,
+        email: profiles.email,
+        fullName: profiles.fullName,
+        isActive: profiles.isActive,
+        mustChangePin: profiles.mustChangePin,
+      })
+      .from(profiles)
+      .where(eq(profiles.id, profileId))
+      .limit(1),
+    db.select({ role: userRoles.role }).from(userRoles).where(eq(userRoles.profileId, profileId)),
+    db
+      .select({ id: teachers.id, isActive: teachers.isActive })
+      .from(teachers)
+      .where(eq(teachers.profileId, profileId))
+      .limit(1),
     db.select({ id: academicYears.id }).from(academicYears).where(eq(academicYears.isActive, true)).limit(1),
   ]);
 
@@ -497,24 +533,50 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       return res.status(401).json({ error: 'Sesi sudah berakhir. Silakan masuk kembali.' });
     }
 
-    // Run revocable session check and user session assembly in parallel (1 DB hop when cached!)
+    // High-sensitivity mutations always check user_sessions live against DB
+    const isSensitiveMutation =
+      req.method !== 'GET' &&
+      /\/(auth\/change-password|auth\/teacher\/change-pin|auth\/account|backup\/|bulk-delete|super-admin\/|revoke-sessions|reset-pin)/i.test(
+        req.path
+      );
+
+    const checkSessionValidity = async (): Promise<boolean> => {
+      if (!payload.sid) return true;
+      const nowMs = Date.now();
+      if (!isSensitiveMutation) {
+        const cachedValid = sessionValidityCache.get(payload.sid);
+        if (cachedValid && cachedValid.profileId === payload.pid && cachedValid.expiresAt > nowMs) {
+          return true;
+        }
+      }
+      const rows = await db
+        .select({ id: userSessions.id })
+        .from(userSessions)
+        .where(
+          and(
+            eq(userSessions.id, payload.sid),
+            eq(userSessions.profileId, payload.pid),
+            isNull(userSessions.revokedAt),
+            gt(userSessions.expiresAt, new Date())
+          )
+        )
+        .limit(1);
+      if (rows.length > 0) {
+        if (sessionValidityCache.size > 400) sessionValidityCache.clear();
+        sessionValidityCache.set(payload.sid, {
+          profileId: payload.pid,
+          expiresAt: nowMs + SESSION_VALIDITY_CACHE_TTL_MS,
+        });
+        return true;
+      }
+      sessionValidityCache.delete(payload.sid);
+      return false;
+    };
+
+    // Run revocable session check and user session assembly in parallel (0 DB queries when warm!)
     const [sessValid, session] = await Promise.all([
-      payload.sid
-        ? db
-            .select({ id: userSessions.id })
-            .from(userSessions)
-            .where(
-              and(
-                eq(userSessions.id, payload.sid),
-                eq(userSessions.profileId, payload.pid),
-                isNull(userSessions.revokedAt),
-                gt(userSessions.expiresAt, new Date())
-              )
-            )
-            .limit(1)
-            .then((rows) => rows.length > 0)
-        : Promise.resolve(true),
-      buildUserSession(payload.pid),
+      checkSessionValidity(),
+      buildUserSession(payload.pid, { bypassCache: isSensitiveMutation }),
     ]);
 
     if (!sessValid) {
@@ -603,11 +665,20 @@ const INTERNAL_META_KEYS = new Set([
   'report_config_versions',
   'backup_history',
   'last_backup_at',
+  'official_admin_bootstrapped',
+  'predikat_v1_3_2_migrated',
 ]);
+const INTERNAL_META_KEY_LIST = Array.from(INTERNAL_META_KEYS);
 
 export async function getSettingMeta<T>(key: string, fallback: T): Promise<T> {
   try {
-    const row = (await db.select().from(settings).where(eq(settings.key, key)).limit(1))[0];
+    const row = (
+      await db
+        .select({ valueJson: settings.valueJson })
+        .from(settings)
+        .where(eq(settings.key, key))
+        .limit(1)
+    )[0];
     if (!row) return fallback;
     return JSON.parse(row.valueJson) as T;
   } catch {
@@ -633,7 +704,9 @@ export async function setSettingMeta(key: string, value: unknown, actorProfileId
         updatedAt: new Date(),
       },
     });
-  invalidateSettingsCache();
+  if (!INTERNAL_META_KEYS.has(key)) {
+    invalidateSettingsCache();
+  }
 }
 
 export async function getAppSettings(options?: { bypassCache?: boolean }): Promise<AppSettings> {
@@ -642,7 +715,11 @@ export async function getAppSettings(options?: { bypassCache?: boolean }): Promi
     return appSettingsCache.value;
   }
   try {
-    const rows = await db.select().from(settings);
+    // CRITICAL BANDWIDTH FIX: exclude multi-MB internal metadata blobs (report_config_versions, backup_history) IN SQL
+    const rows = await db
+      .select({ key: settings.key, valueJson: settings.valueJson })
+      .from(settings)
+      .where(notInArray(settings.key, INTERNAL_META_KEY_LIST));
     const merged: Record<string, unknown> = { ...DEFAULT_APP_SETTINGS };
     for (const row of rows) {
       if (INTERNAL_META_KEYS.has(row.key)) continue;
@@ -773,7 +850,12 @@ export async function saveAppSettings(
     const nextVersion = (history[0]?.version || 0) + 1;
     const snapshot: Partial<AppSettings> = {};
     for (const k of REPORT_CONFIG_KEYS) {
-      (snapshot as Record<string, unknown>)[k] = (nextSettings as unknown as Record<string, unknown>)[k];
+      const val = (nextSettings as unknown as Record<string, unknown>)[k];
+      // Prevent duplicating multi-hundred-KB base64 image blobs across historical versions
+      if (typeof val === 'string' && val.startsWith('data:image/') && val.length > 2048) {
+        continue;
+      }
+      (snapshot as Record<string, unknown>)[k] = val;
     }
     history.unshift({
       version: nextVersion,
@@ -782,7 +864,7 @@ export async function saveAppSettings(
       summary: `Pembaruan format rapor (${touchedReportKeys.slice(0, 4).join(', ')}${touchedReportKeys.length > 4 ? ', dll.' : ''})`,
       snapshot,
     });
-    await setSettingMeta('report_config_versions', history.slice(0, 40), actorProfileId);
+    await setSettingMeta('report_config_versions', history.slice(0, 20), actorProfileId);
   }
 
   return nextSettings;

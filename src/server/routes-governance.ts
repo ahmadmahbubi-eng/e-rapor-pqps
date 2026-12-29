@@ -14,6 +14,7 @@ import {
 import { APP_VERSION } from '../shared/academic.ts';
 import {
   type AuthRequest,
+  getAppSettings,
   getRecentSafeErrors,
   getSettingMeta,
   hashPassword,
@@ -450,28 +451,48 @@ governanceRouter.get(
 
     try {
       const [
-        stuRows,
-        teaRows,
-        clsRows,
-        subjRows,
-        rcRows,
+        stuCountRes,
+        teaCountRes,
+        clsCountRes,
+        subjCountRes,
+        rcCountRes,
         grdCountRes,
         roleRows,
         lastBackupAt,
         backupHistory,
+        appSettings,
       ] = await Promise.all([
-        db.select({ id: students.id }).from(students).where(eq(students.status, 'active')),
-        db.select({ id: teachers.id }).from(teachers).where(eq(teachers.isActive, true)),
-        db.select({ id: classes.id }).from(classes).where(eq(classes.isActive, true)),
-        db.select({ id: subjects.id }).from(subjects).where(eq(subjects.isActive, true)),
-        db.select({ id: reportCards.id, isLocked: reportCards.isLocked }).from(reportCards),
+        db
+          .select({ cnt: sql<number>`count(*)::int` })
+          .from(students)
+          .where(eq(students.status, 'active')),
+        db
+          .select({ cnt: sql<number>`count(*)::int` })
+          .from(teachers)
+          .where(eq(teachers.isActive, true)),
+        db
+          .select({ cnt: sql<number>`count(*)::int` })
+          .from(classes)
+          .where(eq(classes.isActive, true)),
+        db
+          .select({ cnt: sql<number>`count(*)::int` })
+          .from(subjects)
+          .where(eq(subjects.isActive, true)),
+        db
+          .select({
+            total: sql<number>`count(*)::int`,
+            finalized: sql<number>`count(*) filter (where ${reportCards.isLocked} = true)::int`,
+          })
+          .from(reportCards),
         db.select({ cnt: sql<number>`count(*)::int` }).from(grades),
         db
           .select({ role: userRoles.role, profileId: userRoles.profileId, isActive: profiles.isActive })
           .from(userRoles)
-          .innerJoin(profiles, eq(userRoles.profileId, profiles.id)),
+          .innerJoin(profiles, eq(userRoles.profileId, profiles.id))
+          .where(inArray(userRoles.role, ['admin', 'super_admin'])),
         getSettingMeta<string | null>('last_backup_at', null),
         getSettingMeta<BackupHistoryEntryDTO[]>('backup_history', []),
+        getAppSettings(),
       ]);
 
       const activeSuperIds = new Set(
@@ -483,14 +504,17 @@ governanceRouter.get(
           .map((r) => r.profileId)
       );
 
+      const lowDataMode = appSettings.lowDataMode !== false;
       const supabaseConfigured = Boolean(
         process.env.SUPABASE_URL && process.env.SUPABASE_ANON_KEY && process.env.SUPABASE_SERVICE_ROLE_KEY
       );
-      const syncMode: 'supabase' | 'websocket' | 'polling' = supabaseConfigured
-        ? 'supabase'
-        : process.env.VERCEL === '1'
-          ? 'polling'
-          : 'websocket';
+      const syncMode: 'manual' | 'supabase' | 'websocket' | 'polling' = lowDataMode
+        ? 'manual'
+        : supabaseConfigured
+          ? 'supabase'
+          : process.env.VERCEL === '1'
+            ? 'polling'
+            : 'websocket';
 
       const payload: SystemHealthDTO = {
         appVersion: APP_VERSION,
@@ -507,7 +531,7 @@ governanceRouter.get(
         },
         sync: {
           mode: syncMode,
-          configured: syncMode !== 'polling',
+          configured: true,
         },
         auth: {
           mode: 'scrypt-hmac-cookie',
@@ -524,12 +548,12 @@ governanceRouter.get(
           historyCount: backupHistory.length,
         },
         counts: {
-          activeStudents: stuRows.length,
-          activeTeachers: teaRows.length,
-          activeClasses: clsRows.length,
-          activeSubjects: subjRows.length,
-          totalReports: rcRows.length,
-          finalizedReports: rcRows.filter((r) => r.isLocked).length,
+          activeStudents: Number(stuCountRes[0]?.cnt || 0),
+          activeTeachers: Number(teaCountRes[0]?.cnt || 0),
+          activeClasses: Number(clsCountRes[0]?.cnt || 0),
+          activeSubjects: Number(subjCountRes[0]?.cnt || 0),
+          totalReports: Number(rcCountRes[0]?.total || 0),
+          finalizedReports: Number(rcCountRes[0]?.finalized || 0),
           totalGrades: Number(grdCountRes[0]?.cnt || 0),
         },
         recentSafeErrors: getRecentSafeErrors(),

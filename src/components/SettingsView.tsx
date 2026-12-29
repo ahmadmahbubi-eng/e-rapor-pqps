@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
+import { APP_VERSION } from '../shared/academic.ts';
 import type {
   AppSettings,
   AuditLogDTO,
@@ -611,7 +612,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             ))}
             <span className="ml-auto text-[11px] font-mono-num text-[#55665F] px-2">
-              E-RAPOR PQPS v1.2.0
+              E-RAPOR PQPS v{APP_VERSION}
             </span>
           </div>
         )}
@@ -1689,7 +1690,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Keamanan Sesi, PWA & Informasi Versi
                 </h3>
                 <span className="text-[11px] font-mono-num font-bold px-2.5 py-0.5 rounded-lg bg-[#EBF4F0] text-[#0B4F35]">
-                  v1.2.0
+                  v{APP_VERSION}
                 </span>
               </div>
               <p className="text-xs text-[#55665F] leading-relaxed">
@@ -1697,6 +1698,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <strong>“Ingat Saya di Perangkat Ini”</strong>. Token sesi tersimpan aman di server
                 (bukan PIN mentah) dan dapat dicabut sewaktu-waktu dari menu Data Guru.
               </p>
+
+              {/* Mode Hemat Data (Low Bandwidth / Neon Free Tier Optimization) */}
+              <div className="p-3.5 rounded-xl bg-[#EBF4F0]/60 border border-[#0B4F35]/20 space-y-2.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-bold text-[#111815]">
+                      Mode Hemat Data (Low Bandwidth)
+                    </p>
+                    <p className="text-[11px] text-[#55665F] mt-0.5 leading-relaxed">
+                      Menonaktifkan polling otomatis di latar belakang untuk menghemat kuota
+                      internet HP guru dan kuota transfer database Neon. Data diperbarui saat
+                      halaman dibuka, setelah penyimpanan, atau saat menekan tombol Muat Ulang.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer select-none pt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={form.lowDataMode !== false}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          lowDataMode: e.target.checked,
+                        })
+                      }
+                      className="w-4 h-4 accent-[#0B4F35]"
+                    />
+                    <span
+                      className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                        form.lowDataMode !== false
+                          ? 'bg-[#0B4F35] text-white'
+                          : 'bg-amber-100 text-amber-900'
+                      }`}
+                    >
+                      {form.lowDataMode !== false ? 'Aktif' : 'Nonaktif'}
+                    </span>
+                  </label>
+                </div>
+              </div>
 
               <div className="p-3.5 rounded-xl bg-[#FAFBF9] border border-[#E2E8E5] space-y-2.5">
                 <label className="block text-xs font-semibold text-[#111815]">
@@ -1728,7 +1767,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   className="h-9 px-4 rounded-lg bg-[#0B4F35] text-white text-xs font-semibold inline-flex items-center gap-1.5"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  Simpan Durasi Sesi
+                  Simpan Pengaturan Sesi & Hemat Data
                 </button>
               </div>
 

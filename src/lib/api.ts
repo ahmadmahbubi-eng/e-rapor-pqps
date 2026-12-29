@@ -26,14 +26,18 @@ export class ApiError extends Error {
   }
 }
 
+const inFlightGets = new Map<string, Promise<unknown>>();
+
 export async function apiRequest<T = unknown>(
   path: string,
   options: {
     method?: string;
     body?: unknown;
     tokenOverride?: string;
+    signal?: AbortSignal;
   } = {}
 ): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -45,29 +49,53 @@ export async function apiRequest<T = unknown>(
     headers['X-Active-Role'] = memoryActiveRole;
   }
 
-  const res = await fetch(`/api${path}`, {
-    method: options.method || 'GET',
-    headers,
-    credentials: 'same-origin',
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
-
-  const text = await res.text();
-  let json: Record<string, unknown> = {};
-  try {
-    json = text ? JSON.parse(text) : {};
-  } catch {
-    json = { error: text || 'Respons server tidak valid.' };
+  // Coalesce identical concurrent GET requests (0ms TTL: never serves stale completed data)
+  const canDedupe = method === 'GET' && !options.signal;
+  const dedupeKey = canDedupe ? `${path}|${memoryActiveRole || ''}|${token ? '1' : '0'}` : '';
+  if (canDedupe) {
+    const existing = inFlightGets.get(dedupeKey);
+    if (existing) {
+      return existing as Promise<T>;
+    }
   }
 
-  if (!res.ok) {
-    throw new ApiError(
-      String(json.error || `Permintaan gagal (${res.status})`),
-      res.status,
-      json
-    );
+  const run = (async () => {
+    const res = await fetch(`/api${path}`, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      signal: options.signal,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+
+    const text = await res.text();
+    let json: Record<string, unknown> = {};
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      json = { error: text || 'Respons server tidak valid.' };
+    }
+
+    if (!res.ok) {
+      throw new ApiError(
+        String(json.error || `Permintaan gagal (${res.status})`),
+        res.status,
+        json
+      );
+    }
+    return json as T;
+  })();
+
+  if (canDedupe) {
+    inFlightGets.set(dedupeKey, run);
+    run.finally(() => {
+      if (inFlightGets.get(dedupeKey) === run) {
+        inFlightGets.delete(dedupeKey);
+      }
+    });
   }
-  return json as T;
+
+  return run;
 }
 
 // Temporary offline grade draft queue (cleared automatically on logout)

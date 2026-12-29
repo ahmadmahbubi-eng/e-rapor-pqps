@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { getReportLegendCategories } from '../shared/academic.ts';
+import { getEffectiveRankingMode, getReportLegendCategories } from '../shared/academic.ts';
 import type { AppSettings, FullReportCardDTO, GradeCategoryDTO, SubjectDTO } from '../shared/types.ts';
 import { Eye, FileDown } from 'lucide-react';
 
@@ -293,17 +293,21 @@ export const SettingsReportPreview: React.FC<SettingsReportPreviewProps> = ({
               </td>
               <td className="border border-[#111815] px-1.5 py-1 text-center">87,50</td>
               <td className="border border-[#111815] px-1.5 py-1">
-                {draftSettings.showRankingOnReport ? 'Peringkat: 2 dari 18 santri' : ''}
+                {getEffectiveRankingMode(draftSettings) !== 'disabled'
+                  ? 'Peringkat: 2 dari 18 santri'
+                  : ''}
               </td>
             </tr>
           </tbody>
         </table>
 
-        {draftSettings.showRankingOnReport && draftSettings.showRankProgressOnReport && previewSem === 2 && (
-          <div className="mt-2 px-2 py-1 border border-[#CBD5D0] bg-[#F8FBF9] text-[10px]">
-            Perkembangan Peringkat: Naik 2 peringkat dibanding Semester 1.
-          </div>
-        )}
+        {getEffectiveRankingMode(draftSettings) !== 'disabled' &&
+          draftSettings.showRankProgressOnReport &&
+          previewSem === 2 && (
+            <div className="mt-2 px-2 py-1 border border-[#CBD5D0] bg-[#F8FBF9] text-[10px]">
+              Perkembangan Peringkat: Naik 2 peringkat dibanding Semester 1.
+            </div>
+          )}
 
         {draftSettings.showHomeroomNoteOnReport !== false && (
           <div className="mt-2">

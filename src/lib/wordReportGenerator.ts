@@ -7,6 +7,7 @@ import {
   buildBulkReportFileName,
   buildSingleReportFileName,
   formatDecimalID,
+  getDisplayOfficialRank,
   getReportLegendCategories,
   getStudentNis,
 } from '../shared/academic.ts';
@@ -424,9 +425,12 @@ export async function buildReportWordBuffer(
     }
 
     // Rata-rata + Ranking Resmi
+    const displayRank = getDisplayOfficialRank(report.ranking?.officialRank, report.settings, {
+      isLockedArchive: report.isLocked,
+    });
     const rankLabel =
-      report.settings.showRankingOnReport && report.ranking?.officialRank
-        ? `Peringkat: ${report.ranking.officialRank} dari ${report.ranking.totalParticipants} santri`
+      displayRank !== null && report.ranking
+        ? `Peringkat: ${displayRank} dari ${report.ranking.totalParticipants} santri`
         : '';
 
     gradeRows.push(
@@ -492,11 +496,10 @@ export async function buildReportWordBuffer(
       })
     );
 
-    // 4. PERKEMBANGAN RANKING
+    // 4. PERKEMBANGAN RANKING (HANYA JIKA SANTRI MEMILIKI PERINGKAT)
     if (
-      report.settings.showRankingOnReport &&
+      displayRank !== null &&
       report.settings.showRankProgressOnReport &&
-      report.ranking?.officialRank &&
       report.ranking?.progressText
     ) {
       children.push(new Paragraph({ spacing: { before: 70, after: 20 } }));

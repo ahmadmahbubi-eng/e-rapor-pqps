@@ -88,11 +88,12 @@ export async function apiRequest<T = unknown>(
 
   if (canDedupe) {
     inFlightGets.set(dedupeKey, run);
-    run.finally(() => {
+    const cleanup = () => {
       if (inFlightGets.get(dedupeKey) === run) {
         inFlightGets.delete(dedupeKey);
       }
-    });
+    };
+    run.then(cleanup, cleanup);
   }
 
   return run;

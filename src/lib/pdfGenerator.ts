@@ -4,6 +4,7 @@ import {
   buildBulkReportFileName,
   buildSingleReportFileName,
   formatDecimalID,
+  getDisplayOfficialRank,
   getGenderGroupShort,
   getReportLegendCategories,
   getStudentNis,
@@ -42,10 +43,12 @@ export function computeLayoutProfile(report: FullReportCardDTO) {
   }, 0);
   const noteChars = (report.homeroomNote || '').length;
   const hasPromo = report.semester.number === 2 && Boolean(report.promotion);
+  const displayRank = getDisplayOfficialRank(report.ranking?.officialRank, report.settings, {
+    isLockedArchive: report.isLocked,
+  });
   const hasRankProgress = Boolean(
-    report.settings.showRankingOnReport &&
+    displayRank !== null &&
       report.settings.showRankProgressOnReport &&
-      report.ranking?.officialRank &&
       report.ranking?.progressText
   );
 
@@ -332,6 +335,10 @@ function drawSingleReportPage(
     return [String(s.no), s.subjectName, scoreDisplay, compParts.join(' ')];
   });
 
+  const displayRank = getDisplayOfficialRank(report.ranking?.officialRank, report.settings, {
+    isLockedArchive: report.isLocked,
+  });
+
   // Rata-rata + Peringkat resmi row
   tableBody.push([
     {
@@ -345,8 +352,8 @@ function drawSingleReportPage(
     },
     {
       content:
-        report.settings.showRankingOnReport && report.ranking?.officialRank
-          ? `Peringkat: ${report.ranking.officialRank} dari ${report.ranking.totalParticipants} santri`
+        displayRank !== null && report.ranking
+          ? `Peringkat: ${displayRank} dari ${report.ranking.totalParticipants} santri`
           : '',
       styles: { halign: 'left', fontStyle: 'bold', fillColor: [244, 248, 246] },
     },
@@ -390,11 +397,10 @@ function drawSingleReportPage(
     (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY || y + 120;
   y = finalY + layout.sectionGap;
 
-  // --- 4. PERKEMBANGAN RANKING (JIKA DIAKTIFKAN & TERSEDIA) ---
+  // --- 4. PERKEMBANGAN RANKING (JIKA DIAKTIFKAN & SANTRI MEMILIKI PERINGKAT) ---
   if (
-    report.settings.showRankingOnReport &&
+    displayRank !== null &&
     report.settings.showRankProgressOnReport &&
-    report.ranking?.officialRank &&
     report.ranking?.progressText
   ) {
     doc.setFont('helvetica', 'normal');

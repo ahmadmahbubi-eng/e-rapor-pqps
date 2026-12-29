@@ -4,6 +4,7 @@ export type ClassGenderGroup = 'L' | 'P' | 'LP';
 
 export type CompetencyMethod = 'auto' | 'manual' | 'auto_edited';
 export type RankingMethod = 'auto' | 'manual' | 'auto_edited';
+export type RankingDisplayMode = 'top3' | 'top5' | 'top10' | 'all' | 'disabled';
 export type PromotionStatus = 'naik_kelas' | 'tidak_naik' | 'lulus' | 'belum_diputuskan';
 export type ReportStatus =
   | 'belum_diisi'
@@ -49,6 +50,7 @@ export interface AppSettings {
   leaderSignatureUrl: string;
   stampUrl: string;
   showRankingOnReport: boolean;
+  rankingDisplayMode?: RankingDisplayMode;
   showRankProgressOnReport: boolean;
   showHomeroomNoteOnReport: boolean;
   showPromotionOnSem2: boolean;

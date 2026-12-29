@@ -30,6 +30,10 @@ import {
   classMatchesGenderTab,
   generateCompetencyText,
   generateRankProgressText,
+  getDisplayOfficialRank,
+  getEffectiveRankingMode,
+  getRankingModeLabel,
+  getRankingTopLimit,
   getStudentNis,
   getUniqueSortedGradeCategories,
   normalizeClassGenderGroup,
@@ -628,6 +632,7 @@ academicRouter.get('/rankings', requireAuth, async (req: AuthRequest, res) => {
           ),
     ]);
 
+    const appSettings = await getAppSettings();
     const rankMap = new Map(rankRows.map((r) => [r.studentId, r]));
 
     const result = classStudents.map(({ student }) => {
@@ -637,6 +642,13 @@ academicRouter.get('/rankings', requireAuth, async (req: AuthRequest, res) => {
         const g = stGrades.find((x) => x.subjectId === sid);
         return g && (g.isNotApplicable || g.score !== null);
       }).length;
+      const isFinalized = r?.isFinalized ?? false;
+      const effectiveAutoRank = isFinalized
+        ? r?.autoRank ?? null
+        : getDisplayOfficialRank(r?.autoRank, appSettings);
+      const effectiveOfficialRank = isFinalized
+        ? r?.officialRank ?? null
+        : getDisplayOfficialRank(r?.officialRank, appSettings);
       return {
         id: r?.id,
         studentId: student.id,
@@ -650,18 +662,18 @@ academicRouter.get('/rankings', requireAuth, async (req: AuthRequest, res) => {
         completedSubjects: completed,
         totalRequiredSubjects: requiredIds.length,
         isComplete: requiredIds.length > 0 && completed >= requiredIds.length,
-        autoRank: r?.autoRank ?? null,
-        manualRank: r?.manualRank ?? null,
-        officialRank: r?.officialRank ?? null,
+        autoRank: effectiveAutoRank,
+        manualRank: effectiveOfficialRank !== null ? r?.manualRank ?? null : null,
+        officialRank: effectiveOfficialRank,
         method: (r?.method as RankingMethod) || 'auto',
         totalParticipants: r?.totalParticipants ?? 0,
         prevSemesterRank: r?.prevSemesterRank ?? null,
         prevTotalParticipants: r?.prevTotalParticipants ?? null,
-        rankDelta: r?.rankDelta ?? null,
-        progressText: r?.progressText ?? '',
+        rankDelta: effectiveOfficialRank !== null ? r?.rankDelta ?? null : null,
+        progressText: effectiveOfficialRank !== null ? r?.progressText ?? '' : '',
         manualReason: r?.manualReason ?? '',
         isSharedRank: r?.isSharedRank ?? false,
-        isFinalized: r?.isFinalized ?? false,
+        isFinalized,
         needsReverification: r?.needsReverification ?? false,
       };
     });
@@ -763,18 +775,31 @@ academicRouter.post('/rankings/manual', requireAuth, async (req: AuthRequest, re
       return res.status(403).json({ error: 'Ranking sudah difinalisasi dan dikunci.' });
     }
 
-    const totalEligible = items.filter((it) => {
-      const ex = existingMap.get(it.studentId);
-      return ex && ex.averageScore !== null;
-    }).length;
-    const maxAllowedRank = Math.max(totalEligible, items.length);
+    const appSettings = await getAppSettings();
+    const rankLimit = getRankingTopLimit(appSettings);
 
-    // Validate positive integers & range
+    if (rankLimit === 0) {
+      const hasAnyManualRank = items.some(
+        (it) => it.manualRank !== null && it.manualRank !== undefined
+      );
+      if (hasAnyManualRank) {
+        return res.status(400).json({
+          error: 'Ranking sedang dinonaktifkan pada Pengaturan Admin. Ubah kebijakan peringkat terlebih dahulu untuk menetapkan ranking manual.',
+        });
+      }
+    }
+
+    const totalEligible = existingRows.filter((r) => r.averageScore !== null).length;
+    const classMax = Math.max(totalEligible, existingRows.length, items.length);
+    const maxAllowedRank =
+      rankLimit === null ? classMax : rankLimit === 0 ? 0 : Math.min(rankLimit, Math.max(classMax, 1));
+
+    // Validate positive integers & range sesuai kebijakan peringkat aktif
     for (const it of items) {
       if (it.manualRank !== null && it.manualRank !== undefined) {
         if (!Number.isInteger(it.manualRank) || it.manualRank < 1 || it.manualRank > maxAllowedRank) {
           return res.status(400).json({
-            error: `Ranking harus bilangan bulat positif antara 1 sampai ${maxAllowedRank}.`,
+            error: `Ranking manual harus bilangan bulat antara 1 sampai ${maxAllowedRank} sesuai kebijakan peringkat aktif (${getRankingModeLabel(appSettings)}).`,
           });
         }
       }
@@ -784,7 +809,12 @@ academicRouter.post('/rankings/manual', requireAuth, async (req: AuthRequest, re
     const rankCounts = new Map<number, number[]>();
     for (const it of items) {
       const ex = existingMap.get(it.studentId);
-      const effRank = it.method === 'auto' ? ex?.autoRank ?? null : it.manualRank;
+      const effRank =
+        rankLimit === 0
+          ? null
+          : it.method === 'auto'
+          ? getDisplayOfficialRank(ex?.autoRank, appSettings)
+          : it.manualRank;
       if (effRank !== null) {
         const arr = rankCounts.get(effRank) || [];
         arr.push(it.studentId);
@@ -817,8 +847,18 @@ academicRouter.post('/rankings/manual', requireAuth, async (req: AuthRequest, re
       }
 
       const method: RankingMethod =
-        it.method === 'manual' || it.method === 'auto_edited' ? it.method : 'auto';
-      const officialRank = method === 'auto' ? ex.autoRank : it.manualRank;
+        rankLimit === 0
+          ? 'auto'
+          : it.method === 'manual' || it.method === 'auto_edited'
+          ? it.method
+          : 'auto';
+      const normalizedManualRank = method === 'auto' ? null : it.manualRank;
+      const officialRank =
+        rankLimit === 0
+          ? null
+          : method === 'auto'
+          ? getDisplayOfficialRank(ex.autoRank, appSettings)
+          : normalizedManualRank;
       const autoProg = generateRankProgressText(
         officialRank,
         ex.prevSemesterRank,
@@ -826,10 +866,14 @@ academicRouter.post('/rankings/manual', requireAuth, async (req: AuthRequest, re
         ex.prevTotalParticipants
       );
 
+      // Santri di luar batas peringkat tidak menampilkan keterangan penurunan/perkembangan ranking
       const finalProgressText =
-        it.progressText !== undefined && it.progressText.trim() !== ''
+        officialRank === null
+          ? ''
+          : it.progressText !== undefined && it.progressText.trim() !== ''
           ? it.progressText.trim()
           : autoProg.text;
+      const finalRankDelta = officialRank === null ? null : autoProg.delta;
 
       if (ex.officialRank !== officialRank || ex.method !== method) {
         changes.push({
@@ -843,13 +887,13 @@ academicRouter.post('/rankings/manual', requireAuth, async (req: AuthRequest, re
       await db
         .update(rankings)
         .set({
-          manualRank: method === 'auto' ? null : it.manualRank,
+          manualRank: normalizedManualRank,
           officialRank,
           method,
-          rankDelta: autoProg.delta,
+          rankDelta: finalRankDelta,
           progressText: finalProgressText,
           manualReason: String(it.manualReason || '').trim(),
-          isSharedRank: Boolean(it.isSharedRank),
+          isSharedRank: officialRank !== null ? Boolean(it.isSharedRank) : false,
           needsReverification: false,
           updatedById: req.session!.profileId,
           updatedAt: new Date(),
@@ -1383,6 +1427,7 @@ academicRouter.get('/reports', requireAuth, async (req: AuthRequest, res) => {
             .groupBy(reportVersions.reportCardId)
         : [];
 
+    const appSettings = await getAppSettings();
     const rcMap = new Map(rcRows.map((r) => [r.studentId, r]));
     const rankMap = new Map(rankRows.map((r) => [r.studentId, r]));
     const noteMap = new Map(noteRows.map((n) => [n.studentId, n]));
@@ -1413,6 +1458,14 @@ academicRouter.get('/reports', requireAuth, async (req: AuthRequest, res) => {
         const status: ReportStatus = (rc?.status as ReportStatus) || 'belum_diisi';
         if (statusFilter !== 'all' && status !== statusFilter) continue;
 
+        const isLocked = rc?.isLocked ?? false;
+        const autoRankDisplay = isLocked
+          ? rk?.autoRank ?? null
+          : getDisplayOfficialRank(rk?.autoRank, appSettings);
+        const officialRankDisplay = isLocked
+          ? rk?.officialRank ?? null
+          : getDisplayOfficialRank(rk?.officialRank, appSettings);
+
         results.push({
           reportCardId: rc?.id ?? null,
           studentId: student.id,
@@ -1431,14 +1484,14 @@ academicRouter.get('/reports', requireAuth, async (req: AuthRequest, res) => {
           averageScore: rc?.averageScore ?? rk?.averageScore ?? null,
           completedSubjects: rc?.completedSubjects ?? 0,
           totalSubjects: rc?.totalSubjects || classSubjCount,
-          autoRank: rk?.autoRank ?? null,
-          officialRank: rk?.officialRank ?? null,
+          autoRank: autoRankDisplay,
+          officialRank: officialRankDisplay,
           totalParticipants: rk?.totalParticipants ?? 0,
           rankingMethod: (rk?.method as RankingMethod) || 'auto',
           homeroomNote: nt?.noteText ?? '',
           promotionStatus: sem.number === 2 ? ((pr?.status as PromotionStatus) || 'belum_diputuskan') : null,
           targetClassName: sem.number === 2 ? pr?.targetClassName || '' : null,
-          isLocked: rc?.isLocked ?? false,
+          isLocked,
           needsReverification: rc?.needsReverification ?? false,
           finalizedAt: rc?.finalizedAt ? rc.finalizedAt.toISOString() : null,
           versionCount: rc ? verCount.get(rc.id) || 0 : 0,
@@ -1858,13 +1911,48 @@ academicRouter.get('/audit-logs', requireAuth, requireRole(['admin']), async (re
 
 academicRouter.put('/settings', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
   try {
+    const prevSettings = await getAppSettings();
+    const prevRankMode = getEffectiveRankingMode(prevSettings);
+
     const saved = await saveAppSettings(req.body || {}, req.session!.profileId, req.session!.fullName);
+    const nextRankMode = getEffectiveRankingMode(saved);
+
+    // Bila kebijakan peringkat diubah oleh Admin, sinkronkan ranking aktif yang BELUM difinalisasi
+    // (arsip rapor/ranking yang sudah difinalisasi tetap tidak disentuh).
+    if (prevRankMode !== nextRankMode) {
+      const activeSem = (
+        await db
+          .select({ id: semesters.id })
+          .from(semesters)
+          .where(eq(semesters.isActive, true))
+          .limit(1)
+      )[0];
+      if (activeSem) {
+        const rankedClassRows = await db
+          .selectDistinct({ classId: rankings.classId })
+          .from(rankings)
+          .where(and(eq(rankings.semesterId, activeSem.id), eq(rankings.isFinalized, false)));
+        for (const row of rankedClassRows) {
+          await recalculateClassAutoRankings(
+            row.classId,
+            activeSem.id,
+            req.session!.profileId,
+            false,
+            { preserveFinalized: true }
+          );
+        }
+      }
+    }
+
     await writeAuditLog({
       session: req.session!,
       activeRole: req.activeRole,
       action: 'UPDATE_SETTINGS',
       entityType: 'settings',
-      summary: 'Memperbarui pengaturan lembaga dan format rapor',
+      summary:
+        prevRankMode !== nextRankMode
+          ? `Memperbarui pengaturan lembaga & kebijakan peringkat (${getRankingModeLabel(saved)})`
+          : 'Memperbarui pengaturan lembaga dan format rapor',
     });
     broadcastEvent('settings:updated', {});
     res.json(saved);

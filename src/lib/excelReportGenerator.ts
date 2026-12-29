@@ -7,6 +7,7 @@ import {
   buildBulkReportFileName,
   buildSingleReportFileName,
   formatDecimalID,
+  getDisplayOfficialRank,
   getReportLegendCategories,
   getStudentNis,
 } from '../shared/academic.ts';
@@ -223,13 +224,16 @@ function addReportWorksheet(
   }
 
   // 5. RATA-RATA & RANKING RESMI
+  const displayRank = getDisplayOfficialRank(report.ranking?.officialRank, report.settings, {
+    isLockedArchive: report.isLocked,
+  });
   ws.mergeCells(`A${rowIdx}:C${rowIdx}`);
   ws.mergeCells(`E${rowIdx}:G${rowIdx}`);
   ws.getCell(`A${rowIdx}`).value = 'Rata-rata';
   ws.getCell(`D${rowIdx}`).value = formatDecimalID(report.averageScore, 2);
   ws.getCell(`E${rowIdx}`).value =
-    report.settings.showRankingOnReport && report.ranking?.officialRank
-      ? `Peringkat: ${report.ranking.officialRank} dari ${report.ranking.totalParticipants} santri`
+    displayRank !== null && report.ranking
+      ? `Peringkat: ${displayRank} dari ${report.ranking.totalParticipants} santri`
       : '';
 
   ws.getCell(`A${rowIdx}`).alignment = { horizontal: 'center', vertical: 'middle' };
@@ -249,11 +253,10 @@ function addReportWorksheet(
   ws.getRow(rowIdx).height = 21;
   rowIdx++;
 
-  // 6. PERKEMBANGAN RANKING (OPSIONAL)
+  // 6. PERKEMBANGAN RANKING (OPSIONAL — HANYA JIKA SANTRI MEMILIKI PERINGKAT)
   if (
-    report.settings.showRankingOnReport &&
+    displayRank !== null &&
     report.settings.showRankProgressOnReport &&
-    report.ranking?.officialRank &&
     report.ranking?.progressText
   ) {
     ws.getRow(rowIdx).height = 6;

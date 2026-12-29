@@ -1,5 +1,10 @@
 import React from 'react';
-import { formatDecimalID, getReportLegendCategories, getStudentNis } from '../shared/academic.ts';
+import {
+  formatDecimalID,
+  getDisplayOfficialRank,
+  getReportLegendCategories,
+  getStudentNis,
+} from '../shared/academic.ts';
 import type { FullReportCardDTO } from '../shared/types.ts';
 
 interface ReportSheetF4Props {
@@ -14,6 +19,9 @@ export const ReportSheetF4: React.FC<ReportSheetF4Props> = ({ report }) => {
   const canShowDigitalSign =
     !report.settings.requireApprovalForDigitalSign ||
     report.reportStatus === 'sudah_difinalisasi';
+  const displayRank = getDisplayOfficialRank(report.ranking?.officialRank, report.settings, {
+    isLockedArchive: report.isLocked,
+  });
 
   const pw = report.settings.promotionWording || {
     naik: 'NAIK KE KELAS {target_kelas}',
@@ -189,18 +197,17 @@ export const ReportSheetF4: React.FC<ReportSheetF4Props> = ({ report }) => {
               {formatDecimalID(report.averageScore, 2)}
             </td>
             <td className="border border-[#1E2923] py-[1.5mm] px-2 text-[#0B4F35]">
-              {report.settings.showRankingOnReport && report.ranking?.officialRank
-                ? `Peringkat: ${report.ranking.officialRank} dari ${report.ranking.totalParticipants} santri`
+              {displayRank !== null && report.ranking
+                ? `Peringkat: ${displayRank} dari ${report.ranking.totalParticipants} santri`
                 : ''}
             </td>
           </tr>
         </tbody>
       </table>
 
-      {/* 4. PERKEMBANGAN RANKING (OPSIONAL) */}
-      {report.settings.showRankingOnReport &&
+      {/* 4. PERKEMBANGAN RANKING (OPSIONAL — HANYA JIKA SANTRI MEMILIKI PERINGKAT) */}
+      {displayRank !== null &&
         report.settings.showRankProgressOnReport &&
-        report.ranking?.officialRank &&
         report.ranking?.progressText && (
           <div className="mt-2 px-2.5 py-1.5 border border-[#B4C4BC] bg-[#F8FBF9] text-[7.8pt]">
             <strong className="text-[#0B4F35]">Perkembangan Peringkat:</strong>{' '}

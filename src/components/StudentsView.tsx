@@ -1411,11 +1411,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                               <p className="font-bold text-[#0B4F35]">
                                 Rata-rata: {formatDecimalID(rep.averageScore, 2)}
                               </p>
-                              <p className="text-[#55665F]">
-                                {rep.officialRank
-                                  ? `Peringkat ${rep.officialRank} dari ${rep.totalParticipants}`
-                                  : 'Belum diranking'}
-                              </p>
+                              {rep.officialRank ? (
+                                <p className="text-[#55665F]">
+                                  Peringkat {rep.officialRank} dari {rep.totalParticipants}
+                                </p>
+                              ) : null}
                             </div>
                           </div>
                         ))

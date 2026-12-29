@@ -4,6 +4,8 @@ import {
   classMatchesGenderTab,
   formatDecimalID,
   getGenderGroupShort,
+  getRankingModeLabel,
+  getRankingTopLimit,
   getStudentNis,
 } from '../shared/academic.ts';
 import type {
@@ -1203,8 +1205,7 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
                 Pengaturan Ranking Kelas {currentClass?.name}
               </h3>
               <p className="text-xs text-[#55665F] mt-0.5">
-                Ranking otomatis memakai standar kompetisi (1, 2, 2, 4) dari rata-rata asli. Anda
-                dapat mengubah ranking secara manual beserta alasannya.
+                Kebijakan aktif: <strong className="text-[#0B4F35]">{getRankingModeLabel(settings)}</strong> · Ranking otomatis memakai standar kompetisi (1, 2, 2, 4) dari rata-rata asli. Nilai rata-rata seluruh santri tetap tampil untuk evaluasi internal.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1228,9 +1229,9 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || getRankingTopLimit(settings) === 0}
                 onClick={handleSaveManualRankings}
-                className="h-10 px-4 rounded-xl bg-[#0B4F35] text-white text-xs font-semibold flex items-center gap-1.5"
+                className="h-10 px-4 rounded-xl bg-[#0B4F35] text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
               >
                 <Save className="w-3.5 h-3.5" />
                 Simpan Ranking
@@ -1270,107 +1271,125 @@ export const ReportsCenterView: React.FC<ReportsCenterViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#EEF2F0] text-xs">
-                {rankings.map((r) => (
-                  <tr key={r.studentId} className="hover:bg-[#FAFBF9]">
-                    <td className="py-3 px-3 align-top">
-                      <p className="font-semibold text-[#111815] text-sm">{r.studentName}</p>
-                      <p className="font-mono-num text-[#55665F]">
-                        {r.completedSubjects}/{r.totalRequiredSubjects} mapel
-                        {r.needsReverification && (
-                          <span className="text-amber-700 ml-1">· Perlu cek ulang</span>
-                        )}
-                      </p>
-                    </td>
-                    <td className="py-3 px-3 align-top font-mono-num font-bold text-sm text-[#111815]">
-                      {formatDecimalID(r.averageScore, 2)}
-                    </td>
-                    <td className="py-3 px-3 align-top font-mono-num font-semibold text-[#55665F]">
-                      {r.autoRank ? `#${r.autoRank}` : '-'}
-                    </td>
-                    <td className="py-3 px-3 align-top space-y-1.5 min-w-[190px]">
-                      <div className="flex items-center gap-1.5">
-                        <select
-                          disabled={r.isFinalized && !isAdmin}
-                          value={r.method}
-                          onChange={(e) => {
-                            const nextMethod = e.target.value as RankingMethod;
-                            updateRankingRow(r.studentId, {
-                              method: nextMethod,
-                              manualRank:
-                                nextMethod === 'auto' ? null : r.manualRank ?? r.autoRank ?? 1,
-                              officialRank:
-                                nextMethod === 'auto' ? r.autoRank : r.manualRank ?? r.autoRank ?? 1,
-                            });
-                          }}
-                          className="h-9 px-2 rounded-lg border border-[#CBD5D0] bg-white text-xs"
-                        >
-                          <option value="auto">Otomatis</option>
-                          <option value="auto_edited">Otomatis Diedit</option>
-                          <option value="manual">Manual</option>
-                        </select>
-                        <input
-                          type="number"
-                          min={1}
-                          max={Math.max(rankings.length, 1)}
-                          disabled={r.method === 'auto' || (r.isFinalized && !isAdmin)}
-                          value={
-                            r.method === 'auto'
-                              ? r.autoRank ?? ''
-                              : r.manualRank ?? r.officialRank ?? ''
-                          }
-                          onChange={(e) => {
-                            const val = e.target.value ? Number(e.target.value) : null;
-                            updateRankingRow(r.studentId, {
-                              manualRank: val,
-                              officialRank: val,
-                            });
-                          }}
-                          className="w-16 h-9 px-2 rounded-lg border border-[#CBD5D0] text-center font-mono-num font-bold disabled:bg-[#F2F5F3]"
-                        />
-                      </div>
-                      {r.method !== 'auto' && (
-                        <label className="flex items-center gap-1.5 text-[11px] text-[#55665F]">
+                {(() => {
+                  const activeLimit = getRankingTopLimit(settings);
+                  const rankingDisabled = activeLimit === 0;
+                  const maxManualInput =
+                    activeLimit === null
+                      ? Math.max(rankings.length, 1)
+                      : activeLimit === 0
+                      ? 0
+                      : Math.min(activeLimit, Math.max(rankings.length, 1));
+                  return rankings.map((r) => (
+                    <tr key={r.studentId} className="hover:bg-[#FAFBF9]">
+                      <td className="py-3 px-3 align-top">
+                        <p className="font-semibold text-[#111815] text-sm">{r.studentName}</p>
+                        <p className="font-mono-num text-[#55665F]">
+                          {r.completedSubjects}/{r.totalRequiredSubjects} mapel
+                          {r.needsReverification && (
+                            <span className="text-amber-700 ml-1">· Perlu cek ulang</span>
+                          )}
+                        </p>
+                      </td>
+                      <td className="py-3 px-3 align-top font-mono-num font-bold text-sm text-[#111815]">
+                        {formatDecimalID(r.averageScore, 2)}
+                      </td>
+                      <td className="py-3 px-3 align-top font-mono-num font-semibold text-[#55665F]">
+                        {r.autoRank ? `#${r.autoRank}` : '—'}
+                      </td>
+                      <td className="py-3 px-3 align-top space-y-1.5 min-w-[190px]">
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            disabled={rankingDisabled || (r.isFinalized && !isAdmin)}
+                            value={r.method}
+                            onChange={(e) => {
+                              const nextMethod = e.target.value as RankingMethod;
+                              const fallbackRank = r.manualRank ?? r.autoRank ?? null;
+                              updateRankingRow(r.studentId, {
+                                method: nextMethod,
+                                manualRank: nextMethod === 'auto' ? null : fallbackRank,
+                                officialRank: nextMethod === 'auto' ? r.autoRank : fallbackRank,
+                              });
+                            }}
+                            className="h-9 px-2 rounded-lg border border-[#CBD5D0] bg-white text-xs disabled:bg-[#F2F5F3]"
+                          >
+                            <option value="auto">Otomatis</option>
+                            <option value="auto_edited">Otomatis Diedit</option>
+                            <option value="manual">Manual</option>
+                          </select>
                           <input
-                            type="checkbox"
-                            checked={r.isSharedRank}
-                            onChange={(e) =>
-                              updateRankingRow(r.studentId, { isSharedRank: e.target.checked })
+                            type="number"
+                            min={1}
+                            max={Math.max(maxManualInput, 1)}
+                            disabled={
+                              rankingDisabled || r.method === 'auto' || (r.isFinalized && !isAdmin)
                             }
-                            className="accent-[#0B4F35]"
+                            placeholder="—"
+                            value={
+                              r.method === 'auto'
+                                ? r.autoRank ?? ''
+                                : r.manualRank ?? r.officialRank ?? ''
+                            }
+                            onChange={(e) => {
+                              const val = e.target.value ? Number(e.target.value) : null;
+                              updateRankingRow(r.studentId, {
+                                manualRank: val,
+                                officialRank: val,
+                              });
+                            }}
+                            className="w-16 h-9 px-2 rounded-lg border border-[#CBD5D0] text-center font-mono-num font-bold disabled:bg-[#F2F5F3]"
                           />
-                          Peringkat Bersama
-                        </label>
-                      )}
-                    </td>
-                    <td className="py-3 px-3 align-top min-w-[210px]">
-                      <p className="text-[11px] text-[#55665F] mb-1">
-                        Sem sebelumnya: {r.prevSemesterRank ? `#${r.prevSemesterRank}` : 'Belum ada'}
-                      </p>
-                      <input
-                        type="text"
-                        disabled={r.isFinalized && !isAdmin}
-                        value={r.progressText}
-                        onChange={(e) =>
-                          updateRankingRow(r.studentId, { progressText: e.target.value })
-                        }
-                        placeholder="Keterangan perkembangan ranking..."
-                        className="w-full h-9 px-2.5 rounded-lg border border-[#CBD5D0] text-xs"
-                      />
-                    </td>
-                    <td className="py-3 px-3 align-top min-w-[180px]">
-                      <input
-                        type="text"
-                        disabled={r.method === 'auto' || (r.isFinalized && !isAdmin)}
-                        value={r.manualReason}
-                        onChange={(e) =>
-                          updateRankingRow(r.studentId, { manualReason: e.target.value })
-                        }
-                        placeholder={r.method === 'auto' ? '—' : 'Alasan perubahan ranking'}
-                        className="w-full h-9 px-2.5 rounded-lg border border-[#CBD5D0] text-xs disabled:bg-[#F2F5F3]"
-                      />
-                    </td>
-                  </tr>
-                ))}
+                        </div>
+                        {r.method !== 'auto' && !rankingDisabled && (
+                          <label className="flex items-center gap-1.5 text-[11px] text-[#55665F]">
+                            <input
+                              type="checkbox"
+                              checked={r.isSharedRank}
+                              onChange={(e) =>
+                                updateRankingRow(r.studentId, { isSharedRank: e.target.checked })
+                              }
+                              className="accent-[#0B4F35]"
+                            />
+                            Peringkat Bersama
+                          </label>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 align-top min-w-[210px]">
+                        <p className="text-[11px] text-[#55665F] mb-1">
+                          Sem sebelumnya: {r.prevSemesterRank ? `#${r.prevSemesterRank}` : '—'}
+                        </p>
+                        <input
+                          type="text"
+                          disabled={
+                            rankingDisabled || !r.officialRank || (r.isFinalized && !isAdmin)
+                          }
+                          value={r.officialRank ? r.progressText : ''}
+                          onChange={(e) =>
+                            updateRankingRow(r.studentId, { progressText: e.target.value })
+                          }
+                          placeholder={
+                            r.officialRank ? 'Keterangan perkembangan ranking...' : '—'
+                          }
+                          className="w-full h-9 px-2.5 rounded-lg border border-[#CBD5D0] text-xs disabled:bg-[#F2F5F3]"
+                        />
+                      </td>
+                      <td className="py-3 px-3 align-top min-w-[180px]">
+                        <input
+                          type="text"
+                          disabled={
+                            rankingDisabled || r.method === 'auto' || (r.isFinalized && !isAdmin)
+                          }
+                          value={r.manualReason}
+                          onChange={(e) =>
+                            updateRankingRow(r.studentId, { manualReason: e.target.value })
+                          }
+                          placeholder={r.method === 'auto' ? '—' : 'Alasan perubahan ranking'}
+                          className="w-full h-9 px-2.5 rounded-lg border border-[#CBD5D0] text-xs disabled:bg-[#F2F5F3]"
+                        />
+                      </td>
+                    </tr>
+                  ));
+                })()}
               </tbody>
             </table>
           </div>

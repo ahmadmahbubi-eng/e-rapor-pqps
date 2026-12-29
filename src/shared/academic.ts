@@ -4,9 +4,10 @@ import type {
   CompetencyTemplateDTO,
   FullReportCardDTO,
   GradeCategoryDTO,
+  RankingDisplayMode,
 } from './types.ts';
 
-export const APP_VERSION = '1.3.2';
+export const APP_VERSION = '1.3.3';
 
 export const DEFAULT_SUBJECTS_PQPS = [
   { code: 'BAR', name: 'Bahasa Arab', displayOrder: 1 },
@@ -70,6 +71,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   leaderSignatureUrl: '',
   stampUrl: '',
   showRankingOnReport: true,
+  rankingDisplayMode: 'top5',
   showRankProgressOnReport: true,
   showHomeroomNoteOnReport: true,
   showPromotionOnSem2: true,
@@ -425,12 +427,99 @@ export interface RankCandidate {
   isComplete: boolean;
 }
 
+export const VALID_RANKING_DISPLAY_MODES: readonly RankingDisplayMode[] = [
+  'top3',
+  'top5',
+  'top10',
+  'all',
+  'disabled',
+] as const;
+
+export function normalizeRankingDisplayMode(raw: unknown): RankingDisplayMode | null {
+  if (
+    raw === 'top3' ||
+    raw === 'top5' ||
+    raw === 'top10' ||
+    raw === 'all' ||
+    raw === 'disabled'
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+/**
+ * Mengembalikan kebijakan peringkat aktif dari pengaturan.
+ * Default v1.3.3: 'top5' (tampilkan 5 besar).
+ */
+export function getEffectiveRankingMode(
+  settings?: Partial<AppSettings> | null
+): RankingDisplayMode {
+  const explicit = normalizeRankingDisplayMode(settings?.rankingDisplayMode);
+  if (explicit) return explicit;
+  if (settings?.showRankingOnReport === false) return 'disabled';
+  return 'top5';
+}
+
+/**
+ * Mengembalikan batas angka peringkat:
+ * - 0     => ranking dinonaktifkan
+ * - 3/5/10 => hanya peringkat 1..N yang ditampilkan (di luar batas = null)
+ * - null  => semua peringkat ditampilkan
+ */
+export function getRankingTopLimit(settings?: Partial<AppSettings> | null): number | null {
+  const mode = getEffectiveRankingMode(settings);
+  if (mode === 'disabled') return 0;
+  if (mode === 'top3') return 3;
+  if (mode === 'top5') return 5;
+  if (mode === 'top10') return 10;
+  return null;
+}
+
+export function getRankingModeLabel(settings?: Partial<AppSettings> | null): string {
+  const mode = getEffectiveRankingMode(settings);
+  if (mode === 'top3') return 'Tampilkan 3 besar';
+  if (mode === 'top5') return 'Tampilkan 5 besar';
+  if (mode === 'top10') return 'Tampilkan 10 besar';
+  if (mode === 'all') return 'Tampilkan semua ranking';
+  return 'Ranking dinonaktifkan';
+}
+
+/**
+ * Menentukan angka peringkat resmi yang boleh ditampilkan pada rapor/output.
+ * - Mengembalikan null jika ranking dinonaktifkan, rank kosong/<=0, atau di luar batas aktif.
+ * - Untuk arsip rapor lama (sebelum v1.3.3) yang sudah dikunci dan belum memiliki field
+ *   rankingDisplayMode, tetap menghormati pengaturan asli pada snapshot arsip tersebut.
+ */
+export function getDisplayOfficialRank(
+  officialRank: number | null | undefined,
+  settings?: Partial<AppSettings> | null,
+  options?: { isLockedArchive?: boolean }
+): number | null {
+  if (typeof officialRank !== 'number' || !Number.isFinite(officialRank) || officialRank < 1) {
+    return null;
+  }
+  const hasExplicitMode = normalizeRankingDisplayMode(settings?.rankingDisplayMode) !== null;
+  if (options?.isLockedArchive && !hasExplicitMode) {
+    return settings?.showRankingOnReport === false ? null : officialRank;
+  }
+  const limit = getRankingTopLimit(settings);
+  if (limit === 0) return null;
+  if (limit !== null && officialRank > limit) return null;
+  return officialRank;
+}
+
 /**
  * Ranking kompetisi (1, 2, 2, 4) menggunakan rata-rata SEBELUM pembulatan.
- * Santri dengan nilai wajib belum lengkap tidak mendapat ranking final (autoRank = null).
+ * - Santri dengan nilai wajib belum lengkap tidak mendapat ranking (autoRank = null).
+ * - Bila maxRank ditentukan (mis. 5 untuk 5 besar), santri dengan peringkat kompetisi
+ *   <= maxRank tetap mendapat peringkatnya (termasuk jika seri di batas peringkat 5),
+ *   sedangkan santri di luar batas mendapat autoRank = null (bukan 0).
+ * - Bila maxRank === 0, seluruh santri mendapat autoRank = null.
  */
 export function computeCompetitionRankings(
-  candidates: RankCandidate[]
+  candidates: RankCandidate[],
+  maxRank?: number | null
 ): Map<number, { autoRank: number | null; totalParticipants: number }> {
   const eligible = candidates
     .filter((c) => c.isComplete && c.rawAverage !== null)
@@ -443,6 +532,10 @@ export function computeCompetitionRankings(
     result.set(c.studentId, { autoRank: null, totalParticipants });
   }
 
+  if (maxRank === 0) {
+    return result;
+  }
+
   let currentRank = 1;
   for (let i = 0; i < eligible.length; i++) {
     if (i > 0) {
@@ -453,8 +546,10 @@ export function computeCompetitionRankings(
         currentRank = i + 1;
       }
     }
+    const withinLimit =
+      maxRank === undefined || maxRank === null || currentRank <= maxRank;
     result.set(eligible[i].studentId, {
-      autoRank: currentRank,
+      autoRank: withinLimit ? currentRank : null,
       totalParticipants,
     });
   }
@@ -530,7 +625,10 @@ export function checkReportF4Fit(report: FullReportCardDTO): F4FitCheckResult {
     }
   }
 
-  if (report.settings.showRankingOnReport && report.ranking?.officialRank) {
+  const displayRank = getDisplayOfficialRank(report.ranking?.officialRank, report.settings, {
+    isLockedArchive: report.isLocked,
+  });
+  if (displayRank !== null && report.settings.showRankProgressOnReport && report.ranking?.progressText) {
     estimated += 11;
   }
 

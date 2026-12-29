@@ -23,6 +23,8 @@ import {
   calculateValidAverage,
   computeCompetitionRankings,
   generateRankProgressText,
+  getDisplayOfficialRank,
+  getRankingTopLimit,
   getReportLegendCategories,
   getStudentNis,
   normalizeClassGenderGroup,
@@ -178,7 +180,8 @@ export async function recalculateClassAutoRankings(
   classId: number,
   semesterId: number,
   actorProfileId?: number | null,
-  markReverifyIfLocked = false
+  markReverifyIfLocked = false,
+  options?: { preserveFinalized?: boolean }
 ) {
   const [semRow, classSubjs, appSettings] = await Promise.all([
     db
@@ -292,7 +295,8 @@ export async function recalculateClassAutoRankings(
     };
   });
 
-  const computedMap = computeCompetitionRankings(candidates);
+  const rankLimit = getRankingTopLimit(appSettings);
+  const computedMap = computeCompetitionRankings(candidates, rankLimit);
   const existingRankMap = new Map(existingRankings.map((r) => [r.studentId, r]));
   const existingRCMap = new Map(existingRCs.map((rc) => [rc.studentId, rc]));
 
@@ -303,12 +307,36 @@ export async function recalculateClassAutoRankings(
   for (const cand of candidates) {
     const comp = computedMap.get(cand.studentId)!;
     const existing = existingRankMap.get(cand.studentId);
+    const rc = existingRCMap.get(cand.studentId);
+    const isAlreadyFinalized = rc?.status === 'sudah_difinalisasi' && rc.isLocked;
+
+    // Saat sinkronisasi kebijakan ranking dari Pengaturan Admin, jangan ubah arsip/ranking final
+    if (options?.preserveFinalized && (existing?.isFinalized || isAlreadyFinalized)) {
+      continue;
+    }
+
     const prev = prevRankByStudent.get(cand.studentId) ?? null;
 
-    // Never overwrite manual ranking when method is manual or auto_edited!
-    const keepManual =
-      existing && (existing.method === 'manual' || existing.method === 'auto_edited');
-    const officialRank = keepManual ? existing.officialRank : comp.autoRank;
+    // Pertahankan ranking manual selama masih sesuai batas kebijakan peringkat aktif
+    const hasManualMethod = Boolean(
+      existing && (existing.method === 'manual' || existing.method === 'auto_edited')
+    );
+    const manualRankWithinLimit =
+      hasManualMethod &&
+      existing &&
+      rankLimit !== 0 &&
+      typeof existing.officialRank === 'number' &&
+      existing.officialRank >= 1 &&
+      (rankLimit === null || existing.officialRank <= rankLimit);
+
+    const keepManual = Boolean(hasManualMethod && manualRankWithinLimit);
+    const officialRank =
+      rankLimit === 0
+        ? null
+        : keepManual
+        ? existing!.officialRank
+        : comp.autoRank;
+
     const progress = generateRankProgressText(
       officialRank,
       prev?.rank ?? null,
@@ -316,9 +344,15 @@ export async function recalculateClassAutoRankings(
       prev?.total ?? null
     );
 
-    // Keep manually edited progressText if existing was manual and had custom text
+    // Jika santri tidak memiliki ranking (di luar batas top-N / ranking nonaktif),
+    // hilangkan seluruh teks perkembangan/penurunan peringkat.
     const finalProgressText =
-      keepManual && existing.progressText ? existing.progressText : progress.text;
+      officialRank === null
+        ? ''
+        : keepManual && existing?.progressText
+        ? existing.progressText
+        : progress.text;
+    const finalRankDelta = officialRank === null ? null : progress.delta;
 
     rankRowsToUpsert.push({
       studentId: cand.studentId,
@@ -326,16 +360,16 @@ export async function recalculateClassAutoRankings(
       semesterId,
       averageScore: cand.rawAverage,
       autoRank: comp.autoRank,
-      manualRank: keepManual ? existing.manualRank : null,
+      manualRank: keepManual ? existing!.manualRank : null,
       officialRank,
-      method: keepManual ? existing.method : 'auto',
+      method: keepManual ? existing!.method : 'auto',
       totalParticipants: comp.totalParticipants,
       prevSemesterRank: prev?.rank ?? null,
       prevTotalParticipants: prev?.total ?? null,
-      rankDelta: progress.delta,
+      rankDelta: finalRankDelta,
       progressText: finalProgressText,
-      manualReason: existing?.manualReason ?? '',
-      isSharedRank: existing?.isSharedRank ?? false,
+      manualReason: keepManual ? existing?.manualReason ?? '' : '',
+      isSharedRank: keepManual ? existing?.isSharedRank ?? false : false,
       updatedById: actorProfileId ?? existing?.updatedById ?? null,
       isFinalized: existing?.isFinalized ?? false,
       needsReverification:
@@ -346,8 +380,6 @@ export async function recalculateClassAutoRankings(
     });
 
     // Update report_cards summary status
-    const rc = existingRCMap.get(cand.studentId);
-    const isAlreadyFinalized = rc?.status === 'sudah_difinalisasi' && rc.isLocked;
     const nextStatus: ReportStatus = isAlreadyFinalized
       ? 'sudah_difinalisasi'
       : cand.completedTotal === 0
@@ -381,12 +413,16 @@ export async function recalculateClassAutoRankings(
         set: {
           averageScore: sql`excluded.average_score`,
           autoRank: sql`excluded.auto_rank`,
+          manualRank: sql`excluded.manual_rank`,
           officialRank: sql`excluded.official_rank`,
+          method: sql`excluded.method`,
           totalParticipants: sql`excluded.total_participants`,
           prevSemesterRank: sql`excluded.prev_semester_rank`,
           prevTotalParticipants: sql`excluded.prev_total_participants`,
           rankDelta: sql`excluded.rank_delta`,
           progressText: sql`excluded.progress_text`,
+          manualReason: sql`excluded.manual_reason`,
+          isSharedRank: sql`excluded.is_shared_rank`,
           needsReverification: sql`excluded.needs_reverification`,
           updatedAt: sql`excluded.updated_at`,
         },
@@ -632,16 +668,20 @@ export async function buildFullReportCard(
     subjects: subjectRows,
     averageScore: rawAverage,
     ranking: rankRow
-      ? {
-          officialRank: rankRow.officialRank,
-          autoRank: rankRow.autoRank,
-          totalParticipants: rankRow.totalParticipants,
-          prevSemesterRank: rankRow.prevSemesterRank,
-          prevTotalParticipants: rankRow.prevTotalParticipants,
-          rankDelta: rankRow.rankDelta,
-          progressText: rankRow.progressText || '',
-          method: (rankRow.method as RankingMethod) || 'auto',
-        }
+      ? (() => {
+          const displayOfficialRank = getDisplayOfficialRank(rankRow.officialRank, appSettings);
+          const displayAutoRank = getDisplayOfficialRank(rankRow.autoRank, appSettings);
+          return {
+            officialRank: displayOfficialRank,
+            autoRank: displayAutoRank,
+            totalParticipants: rankRow.totalParticipants,
+            prevSemesterRank: rankRow.prevSemesterRank,
+            prevTotalParticipants: rankRow.prevTotalParticipants,
+            rankDelta: displayOfficialRank !== null ? rankRow.rankDelta : null,
+            progressText: displayOfficialRank !== null ? rankRow.progressText || '' : '',
+            method: (rankRow.method as RankingMethod) || 'auto',
+          };
+        })()
       : null,
     homeroomNote: noteRow?.noteText || '',
     promotion:
@@ -931,16 +971,20 @@ export async function buildBulkFullReportCards(
       subjects: subjectRows,
       averageScore: rawAverage,
       ranking: rankRow
-        ? {
-            officialRank: rankRow.officialRank,
-            autoRank: rankRow.autoRank,
-            totalParticipants: rankRow.totalParticipants,
-            prevSemesterRank: rankRow.prevSemesterRank,
-            prevTotalParticipants: rankRow.prevTotalParticipants,
-            rankDelta: rankRow.rankDelta,
-            progressText: rankRow.progressText || '',
-            method: (rankRow.method as RankingMethod) || 'auto',
-          }
+        ? (() => {
+            const displayOfficialRank = getDisplayOfficialRank(rankRow.officialRank, appSettings);
+            const displayAutoRank = getDisplayOfficialRank(rankRow.autoRank, appSettings);
+            return {
+              officialRank: displayOfficialRank,
+              autoRank: displayAutoRank,
+              totalParticipants: rankRow.totalParticipants,
+              prevSemesterRank: rankRow.prevSemesterRank,
+              prevTotalParticipants: rankRow.prevTotalParticipants,
+              rankDelta: displayOfficialRank !== null ? rankRow.rankDelta : null,
+              progressText: displayOfficialRank !== null ? rankRow.progressText || '' : '',
+              method: (rankRow.method as RankingMethod) || 'auto',
+            };
+          })()
         : null,
       homeroomNote: noteRow?.noteText || '',
       promotion:

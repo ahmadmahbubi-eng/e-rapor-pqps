@@ -23,6 +23,7 @@ import {
   userSessions,
 } from '../db/schema.ts';
 import {
+  getDisplayOfficialRank,
   getGenderGroupLabel,
   getGenderGroupShort,
   getStudentNis,
@@ -2103,6 +2104,7 @@ coreRouter.get('/students/:id/history', requireAuth, async (req: AuthRequest, re
       db.select().from(academicYears),
       db.select().from(semesters),
     ]);
+    const appSettings = await getAppSettings();
     const clsMap = new Map(clsRows.map((c) => [c.id, c.name]));
     const yrMap = new Map(yrRows.map((y) => [y.id, y.name]));
     const semMap = new Map(semRows.map((s) => [s.id, s]));
@@ -2116,13 +2118,16 @@ coreRouter.get('/students/:id/history', requireAuth, async (req: AuthRequest, re
       reports: rcRows.map((r) => {
         const sem = semMap.get(r.semesterId);
         const rk = rankRows.find((k) => k.semesterId === r.semesterId);
+        const officialRank = r.isLocked
+          ? rk?.officialRank ?? null
+          : getDisplayOfficialRank(rk?.officialRank, appSettings);
         return {
           ...r,
           className: clsMap.get(r.classId) || '-',
           semesterName: sem?.name || '-',
           semesterNumber: sem?.number || 1,
           academicYearName: sem ? yrMap.get(sem.academicYearId) || '-' : '-',
-          officialRank: rk?.officialRank ?? null,
+          officialRank,
           totalParticipants: rk?.totalParticipants ?? 0,
         };
       }),

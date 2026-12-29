@@ -15,7 +15,12 @@ import {
   auditLogs,
   settings,
 } from '../db/schema.ts';
-import { DEFAULT_APP_SETTINGS, normalizeClassGenderGroup } from '../shared/academic.ts';
+import {
+  DEFAULT_APP_SETTINGS,
+  getEffectiveRankingMode,
+  normalizeClassGenderGroup,
+  normalizeRankingDisplayMode,
+} from '../shared/academic.ts';
 import type {
   AppSettings,
   BackupHistoryEntryDTO,
@@ -757,6 +762,9 @@ export async function getAppSettings(options?: { bypassCache?: boolean }): Promi
     ) {
       merged.logoUrl = '/logo-pqps.jpeg';
     }
+    const effectiveRankingMode = getEffectiveRankingMode(merged as Partial<AppSettings>);
+    merged.rankingDisplayMode = effectiveRankingMode;
+    merged.showRankingOnReport = effectiveRankingMode !== 'disabled';
     const result = merged as unknown as AppSettings;
     appSettingsCache = { value: result, expiresAt: now + SETTINGS_CACHE_TTL_MS };
     return result;
@@ -775,6 +783,7 @@ const REPORT_CONFIG_KEYS = new Set([
   'paperMarginMm',
   'minReadableFontPt',
   'showRankingOnReport',
+  'rankingDisplayMode',
   'showRankProgressOnReport',
   'showHomeroomNoteOnReport',
   'showPromotionOnSem2',
@@ -815,6 +824,13 @@ export async function saveAppSettings(
       1,
       Math.min(90, Math.round(Number(safeUpdates.sessionDurationDays) || 30))
     );
+  }
+  if (safeUpdates.rankingDisplayMode !== undefined) {
+    const normalizedMode = normalizeRankingDisplayMode(safeUpdates.rankingDisplayMode) || 'top5';
+    safeUpdates.rankingDisplayMode = normalizedMode;
+    safeUpdates.showRankingOnReport = normalizedMode !== 'disabled';
+  } else if (safeUpdates.showRankingOnReport === false) {
+    safeUpdates.rankingDisplayMode = 'disabled';
   }
 
   const entries = Object.entries(safeUpdates).filter(

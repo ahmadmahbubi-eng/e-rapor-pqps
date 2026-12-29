@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
-import { APP_VERSION } from '../shared/academic.ts';
+import { APP_VERSION, getEffectiveRankingMode } from '../shared/academic.ts';
 import type {
   AppSettings,
   AuditLogDTO,
   BackupHistoryEntryDTO,
   CompetencyTemplateDTO,
   GradeCategoryDTO,
+  RankingDisplayMode,
   ReportConfigVersionDTO,
   SubjectDTO,
   SystemBackupSummaryDTO,
@@ -1452,24 +1453,83 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
+            {/* Kebijakan Peringkat Santri (v1.3.3) */}
+            <div className="p-4 rounded-xl border border-[#DCE5E0] bg-[#FAFBF9] space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <div>
+                  <p className="text-xs sm:text-sm font-bold text-[#111815]">
+                    Kebijakan Peringkat / Ranking Santri pada Rapor
+                  </p>
+                  <p className="text-[11px] text-[#55665F] mt-0.5 leading-relaxed">
+                    Santri di luar batas peringkat tidak diberi angka ranking dan bagian peringkat pada rapor (pratinjau, PDF, Word, Excel, cetak) disembunyikan otomatis. Nilai rata-rata seluruh santri tetap tampil untuk evaluasi internal.
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                {(
+                  [
+                    { value: 'top3', label: 'Tampilkan 3 besar', desc: 'Peringkat 1 – 3' },
+                    { value: 'top5', label: 'Tampilkan 5 besar', desc: 'Default (1 – 5)' },
+                    { value: 'top10', label: 'Tampilkan 10 besar', desc: 'Peringkat 1 – 10' },
+                    { value: 'all', label: 'Tampilkan semua ranking', desc: 'Seluruh santri' },
+                    { value: 'disabled', label: 'Nonaktifkan ranking', desc: 'Sembunyikan semua' },
+                  ] as Array<{ value: RankingDisplayMode; label: string; desc: string }>
+                ).map((opt) => {
+                  const activeMode = getEffectiveRankingMode(form);
+                  const selected = activeMode === opt.value;
+                  return (
+                    <label
+                      key={opt.value}
+                      className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-colors ${
+                        selected
+                          ? 'border-[#0B4F35] bg-[#EBF4F0]'
+                          : 'border-[#DCE5E0] bg-white hover:border-[#0B4F35]/40'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="rankingDisplayMode"
+                        value={opt.value}
+                        checked={selected}
+                        onChange={() =>
+                          setForm({
+                            ...form,
+                            rankingDisplayMode: opt.value,
+                            showRankingOnReport: opt.value !== 'disabled',
+                          })
+                        }
+                        className="mt-0.5 w-4 h-4 accent-[#0B4F35] shrink-0"
+                      />
+                      <span className="min-w-0">
+                        <span className="block text-xs font-semibold text-[#111815] leading-snug">
+                          {opt.label}
+                        </span>
+                        <span className="block text-[11px] text-[#55665F]">{opt.desc}</span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-              <label className="flex items-center gap-3 text-xs sm:text-sm text-[#111815] cursor-pointer">
+              <label
+                className={`flex items-center gap-3 text-xs sm:text-sm cursor-pointer ${
+                  getEffectiveRankingMode(form) === 'disabled'
+                    ? 'text-[#8A9992]'
+                    : 'text-[#111815]'
+                }`}
+              >
                 <input
                   type="checkbox"
-                  checked={form.showRankingOnReport}
-                  onChange={(e) => setForm({ ...form, showRankingOnReport: e.target.checked })}
-                  className="w-4 h-4 accent-[#0B4F35]"
-                />
-                Tampilkan Peringkat / Ranking Kelas pada lembar cetak rapor
-              </label>
-              <label className="flex items-center gap-3 text-xs sm:text-sm text-[#111815] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={form.showRankProgressOnReport}
+                  disabled={getEffectiveRankingMode(form) === 'disabled'}
+                  checked={
+                    getEffectiveRankingMode(form) !== 'disabled' && form.showRankProgressOnReport
+                  }
                   onChange={(e) => setForm({ ...form, showRankProgressOnReport: e.target.checked })}
                   className="w-4 h-4 accent-[#0B4F35]"
                 />
-                Tampilkan kotak Perkembangan Ranking (Sem 1 ke Sem 2)
+                Tampilkan kotak Perkembangan Ranking (khusus santri yang masuk batas peringkat)
               </label>
               <label className="flex items-center gap-3 text-xs sm:text-sm text-[#111815] cursor-pointer">
                 <input

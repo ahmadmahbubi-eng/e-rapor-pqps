@@ -1,4 +1,4 @@
-const CACHE_NAME = 'erapor-pqps-v1.3.2-lowbw';
+const CACHE_NAME = 'erapor-pqps-v1.3.3-ranking';
 const APP_SHELL = [
   '/',
   '/manifest.webmanifest',

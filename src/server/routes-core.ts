@@ -42,6 +42,7 @@ import {
   getSettingMeta,
   hashActivationCode,
   hashPassword,
+  invalidateSessionCache,
   isSessionAdmin,
   requireAuth,
   requireRole,
@@ -65,6 +66,7 @@ import { ensureCoreSetup, OFFICIAL_ADMIN_BOOTSTRAPPED_KEY, OFFICIAL_ADMIN_DEFAUL
 import {
   getCompetencyTemplatesCached,
   getGradeCategoriesCached,
+  recalculateClassAutoRankings,
   resolveDefaultSubjectIdsForNewClass,
 } from './helpers.ts';
 import { broadcastEvent, getAllowedRealtimeConfigForSession } from './realtime.ts';
@@ -2428,6 +2430,119 @@ coreRouter.delete('/students/:id', requireAuth, requireRole(['admin']), async (r
   }
 });
 
+// Direct student removal for teachers (and admins) scoped strictly to the teacher's own classes.
+// Permanently removes selected inactive/departed students from the app in one atomic transaction.
+coreRouter.post('/students/teacher-delete', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const rawIds: unknown[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const uniqueIds = Array.from(
+      new Set(rawIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))
+    );
+    if (uniqueIds.length === 0) {
+      return res.status(400).json({ error: 'Pilih minimal satu santri yang ingin dihapus.' });
+    }
+    if (uniqueIds.length > 100) {
+      return res.status(400).json({ error: 'Maksimal 100 santri dapat dihapus sekaligus.' });
+    }
+
+    const session = req.session!;
+    const isAdmin = isSessionAdmin(session);
+
+    const matched = await db
+      .select({
+        id: students.id,
+        fullName: students.fullName,
+        nis: students.nis,
+        nism: students.nism,
+        currentClassId: students.currentClassId,
+        status: students.status,
+      })
+      .from(students)
+      .where(inArray(students.id, uniqueIds));
+
+    if (matched.length === 0) {
+      return res.status(404).json({ error: 'Data santri tidak ditemukan atau sudah terhapus.' });
+    }
+
+    if (!isAdmin) {
+      const allowedClassIds = new Set<number>([
+        ...session.homeroomClassIds,
+        ...session.teacherAssignments.map((a) => a.classId),
+      ]);
+      const unauthorized = matched.find(
+        (s) => s.currentClassId === null || !allowedClassIds.has(s.currentClassId)
+      );
+      if (unauthorized) {
+        return res.status(403).json({
+          error: `Anda tidak memiliki izin menghapus santri "${unauthorized.fullName}" karena bukan anggota kelas Anda.`,
+        });
+      }
+    }
+
+    const validIds = matched.map((s) => s.id);
+    const affectedClassIds = Array.from(
+      new Set(
+        matched
+          .map((s) => s.currentClassId)
+          .filter((cid): cid is number => cid !== null && cid > 0)
+      )
+    );
+
+    // Atomic permanent delete (cascades grades, enrollments, rankings, report cards, notes, promotions)
+    await db.transaction(async (tx) => {
+      await tx.delete(students).where(inArray(students.id, validIds));
+    });
+
+    // Refresh automatic rankings on active semester for affected classes so remaining ranks stay accurate
+    try {
+      const activeSems = await db
+        .select({ id: semesters.id })
+        .from(semesters)
+        .where(eq(semesters.isActive, true));
+      for (const sem of activeSems) {
+        for (const cid of affectedClassIds) {
+          await recalculateClassAutoRankings(cid, sem.id);
+        }
+      }
+    } catch (rankErr) {
+      console.error('Non-fatal ranking refresh after student delete:', rankErr);
+    }
+
+    const previewNames = matched
+      .slice(0, 5)
+      .map((s) => s.fullName)
+      .join(', ');
+    await writeAuditLog({
+      session,
+      activeRole: req.activeRole,
+      action: 'TEACHER_DELETE_STUDENTS',
+      entityType: 'student',
+      entityId: validIds.length === 1 ? validIds[0] : 'bulk',
+      summary: `Menghapus langsung ${validIds.length} santri dari kelas: ${previewNames}${
+        validIds.length > 5 ? ` (+${validIds.length - 5} lainnya)` : ''
+      }`,
+      oldValue: matched.map((s) => ({
+        id: s.id,
+        fullName: s.fullName,
+        nis: getStudentNis(s),
+        currentClassId: s.currentClassId,
+      })),
+    });
+
+    await broadcastEvent('data:changed', { entity: 'student' });
+
+    res.json({
+      ok: true,
+      deletedCount: validIds.length,
+      deletedIds: validIds,
+      message: `${validIds.length} data santri berhasil dihapus dari aplikasi.`,
+    });
+  } catch (error) {
+    console.error('Teacher delete students error:', error);
+    res.status(500).json({ error: 'Gagal menghapus data santri.' });
+  }
+});
+
 // Excel Bulk Import Students — auto-creates classes per (className, gender, academicYearId), single NIS, never deletes existing
 coreRouter.post('/students/import', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
   try {
@@ -4018,34 +4133,67 @@ coreRouter.post('/classes', requireAuth, requireRole(['admin']), async (req: Aut
   }
 });
 
-coreRouter.put('/classes/:id', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+coreRouter.put('/classes/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ error: 'ID kelas tidak valid.' });
+    }
     const b = req.body || {};
+    const session = req.session!;
+    const isAdmin = isSessionAdmin(session);
+
     const existing = (await db.select().from(classes).where(eq(classes.id, id)).limit(1))[0];
     if (!existing) return res.status(404).json({ error: 'Kelas tidak ditemukan.' });
+
+    const isHomeroomOfClass = session.homeroomClassIds.includes(id);
+    const isTeacherOfClass = session.teacherAssignments.some((a) => a.classId === id);
+
+    if (!isAdmin && !isHomeroomOfClass && !isTeacherOfClass) {
+      return res.status(403).json({
+        error: 'Anda hanya dapat mengedit kelas dan mata pelajaran yang Anda ampu atau wali.',
+      });
+    }
+
+    const nextName = b.name !== undefined ? String(b.name).trim() : existing.name;
+    if (!nextName) {
+      return res.status(400).json({ error: 'Nama kelas tidak boleh kosong.' });
+    }
 
     const nextGender: ClassGenderGroup =
       b.genderGroup !== undefined
         ? normalizeClassGenderGroup(b.genderGroup)
         : normalizeClassGenderGroup(existing.genderGroup);
 
+    const nextPesantrenLevel =
+      b.pesantrenLevel !== undefined ? String(b.pesantrenLevel).trim() : existing.pesantrenLevel;
+
+    // Fetch existing subject IDs before updating so non-homeroom teachers get access to newly added subjects
+    const prevClassSubjs = Array.isArray(b.subjectIds)
+      ? await db
+          .select({ subjectId: classSubjects.subjectId })
+          .from(classSubjects)
+          .where(eq(classSubjects.classId, id))
+      : [];
+    const prevSubjectIdSet = new Set(prevClassSubjs.map((cs) => cs.subjectId));
+
     const updated = (
       await db
         .update(classes)
         .set({
-          name: b.name !== undefined ? String(b.name).trim() : existing.name,
+          name: nextName,
           genderGroup: nextGender,
-          pesantrenLevel:
-            b.pesantrenLevel !== undefined ? String(b.pesantrenLevel).trim() : existing.pesantrenLevel,
-          levelOrder: b.levelOrder !== undefined ? Number(b.levelOrder) : existing.levelOrder,
-          isActive: b.isActive !== undefined ? Boolean(b.isActive) : existing.isActive,
+          pesantrenLevel: nextPesantrenLevel,
+          // Only admins can alter levelOrder or active status
+          levelOrder: isAdmin && b.levelOrder !== undefined ? Number(b.levelOrder) : existing.levelOrder,
+          isActive: isAdmin && b.isActive !== undefined ? Boolean(b.isActive) : existing.isActive,
         })
         .where(eq(classes.id, id))
         .returning()
     )[0];
 
-    if (b.homeroomTeacherId !== undefined) {
+    // Only admins can reassign homeroom teacher
+    if (isAdmin && b.homeroomTeacherId !== undefined) {
       if (b.homeroomTeacherId) {
         await db
           .insert(homeroomAssignments)
@@ -4069,11 +4217,14 @@ coreRouter.put('/classes/:id', requireAuth, requireRole(['admin']), async (req: 
             )
           );
       }
+      invalidateSessionCache();
     }
 
+    let finalSubjectCount: number | undefined;
     if (Array.isArray(b.subjectIds)) {
-      await db.delete(classSubjects).where(eq(classSubjects.classId, id));
-      const allSubjs = await db.select().from(subjects);
+      const allSubjs = await db
+        .select({ id: subjects.id, displayOrder: subjects.displayOrder })
+        .from(subjects);
       const orderMap = new Map(allSubjs.map((s) => [s.id, s.displayOrder]));
       const uniqueIds: number[] = Array.from(
         new Set(
@@ -4082,23 +4233,69 @@ coreRouter.put('/classes/:id', requireAuth, requireRole(['admin']), async (req: 
             .filter((sid: number) => Number.isFinite(sid) && orderMap.has(sid))
         )
       );
-      if (uniqueIds.length > 0) {
-        await db
-          .insert(classSubjects)
-          .values(
-            uniqueIds.map((sid) => ({
-              classId: id,
-              subjectId: sid,
-              isRequired: true,
-              displayOrder: orderMap.get(sid) || 1,
-              isDemo: false,
-            }))
-          )
-          .onConflictDoNothing();
+      finalSubjectCount = uniqueIds.length;
+
+      await db.transaction(async (tx) => {
+        await tx.delete(classSubjects).where(eq(classSubjects.classId, id));
+        if (uniqueIds.length > 0) {
+          await tx
+            .insert(classSubjects)
+            .values(
+              uniqueIds.map((sid) => ({
+                classId: id,
+                subjectId: sid,
+                isRequired: true,
+                displayOrder: orderMap.get(sid) || 1,
+                isDemo: false,
+              }))
+            )
+            .onConflictDoNothing();
+        }
+        // If a non-homeroom subject teacher added brand-new subjects to their class,
+        // automatically link those newly added subjects to them so they can grade them right away
+        if (!isAdmin && !isHomeroomOfClass && session.teacherId) {
+          const newlyAddedIds = uniqueIds.filter((sid) => !prevSubjectIdSet.has(sid));
+          if (newlyAddedIds.length > 0) {
+            await tx
+              .insert(teacherAssignments)
+              .values(
+                newlyAddedIds.map((sid) => ({
+                  teacherId: session.teacherId!,
+                  classId: id,
+                  subjectId: sid,
+                  academicYearId: existing.academicYearId,
+                  isDemo: false,
+                }))
+              )
+              .onConflictDoNothing();
+          }
+        }
+      });
+
+      if (!isAdmin && !isHomeroomOfClass) {
+        invalidateSessionCache(session.profileId);
       }
     }
 
-    broadcastEvent('data:changed', { entity: 'class' });
+    await writeAuditLog({
+      session,
+      activeRole: req.activeRole,
+      action: 'UPDATE_CLASS',
+      entityType: 'class',
+      entityId: id,
+      summary: `Memperbarui kelas "${updated.name}"${
+        finalSubjectCount !== undefined ? ` (${finalSubjectCount} mapel)` : ''
+      }`,
+      oldValue: { name: existing.name, genderGroup: existing.genderGroup, pesantrenLevel: existing.pesantrenLevel },
+      newValue: {
+        name: updated.name,
+        genderGroup: updated.genderGroup,
+        pesantrenLevel: updated.pesantrenLevel,
+        subjectCount: finalSubjectCount,
+      },
+    });
+
+    await broadcastEvent('data:changed', { entity: 'class' });
     res.json(updated);
   } catch (error) {
     console.error('Update class error:', error);

@@ -485,7 +485,7 @@ export default function App() {
   const currentIsAdmin = isAdminRole(activeRole);
   const currentIsHomeroom = Boolean(session?.homeroomClassIds?.length);
 
-  // Admin: 7 menus | Guru: max 3 menus (Beranda, Input Nilai, Rapor Santri)
+  // Admin: 7 menus | Guru: 5 menus (Beranda, Data Santri, Kelas & Mapel, Input Nilai, Rapor Santri)
   const menuItems = useMemo(() => {
     if (currentIsAdmin) {
       return [
@@ -500,6 +500,8 @@ export default function App() {
     }
     return [
       { id: 'dashboard' as MenuId, label: 'Beranda', icon: LayoutDashboard },
+      { id: 'students' as MenuId, label: 'Data Santri', icon: Users },
+      { id: 'classes' as MenuId, label: 'Kelas & Mapel', icon: BookOpen },
       { id: 'grades' as MenuId, label: 'Input Nilai', icon: ClipboardEdit },
       { id: 'reports' as MenuId, label: 'Rapor Santri', icon: FileText },
     ];
@@ -557,7 +559,8 @@ export default function App() {
       ]
     : [
         { id: 'dashboard' as MenuId, label: 'Beranda', icon: LayoutDashboard },
-        { id: 'grades' as MenuId, label: 'Input Nilai', icon: ClipboardEdit },
+        { id: 'students' as MenuId, label: 'Santri', icon: Users },
+        { id: 'grades' as MenuId, label: 'Nilai', icon: ClipboardEdit },
         { id: 'reports' as MenuId, label: 'Rapor', icon: FileText },
       ];
 
@@ -755,10 +758,11 @@ export default function App() {
                 onDataMutated={handleGradeMutated}
               />
             )}
-            {activeMenu === 'students' && currentIsAdmin && context && (
+            {activeMenu === 'students' && context && (
               <StudentsView
                 classes={context.classes}
-                isAdmin={true}
+                isAdmin={currentIsAdmin}
+                session={session}
                 onDataMutated={handleDataMutated}
               />
             )}
@@ -773,13 +777,14 @@ export default function App() {
               />
             )}
 
-            {activeMenu === 'classes' && currentIsAdmin && context && (
+            {activeMenu === 'classes' && context && (
               <ClassesSubjectsView
                 academicYears={context.academicYears}
                 semesters={context.semesters}
                 classes={context.classes}
                 subjects={context.subjects}
-                isAdmin={true}
+                isAdmin={currentIsAdmin}
+                session={session}
                 onDataMutated={handleDataMutated}
               />
             )}

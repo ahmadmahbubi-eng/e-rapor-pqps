@@ -13,6 +13,7 @@ import type {
   GenderGroup,
   ImportPreviewDTO,
   StudentDTO,
+  UserSession,
 } from '../shared/types.ts';
 import { BulkActionModal } from './BulkActionModal.tsx';
 import { ExcelDropzone } from './ExcelDropzone.tsx';
@@ -37,6 +38,7 @@ import {
 interface StudentsViewProps {
   classes: ClassDTO[];
   isAdmin: boolean;
+  session?: UserSession;
   onDataMutated: () => void;
 }
 
@@ -86,7 +88,12 @@ const EMPTY_FORM = {
   entryYear: String(new Date().getFullYear()),
 };
 
-export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, onDataMutated }) => {
+export const StudentsView: React.FC<StudentsViewProps> = ({
+  classes,
+  isAdmin,
+  session,
+  onDataMutated,
+}) => {
   const [genderTab, setGenderTab] = useState<GenderGroup>('L');
   const [students, setStudents] = useState<StudentDTO[]>([]);
   const [loading, setLoading] = useState(true);
@@ -149,9 +156,42 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
     errors: Array<{ row: number; message: string }>;
   } | null>(null);
 
+  // Simple 1-click delete confirmation for teachers (mark & delete without complex steps)
+  const [quickDeleteTargets, setQuickDeleteTargets] = useState<StudentDTO[] | null>(null);
+  const [quickDeleting, setQuickDeleting] = useState(false);
+
+  const scopedClasses = useMemo(() => {
+    if (isAdmin) return classes;
+    if (!session) return [];
+    const allowedIds = new Set<number>([
+      ...session.homeroomClassIds,
+      ...session.teacherAssignments.map((a) => a.classId),
+    ]);
+    return classes.filter((c) => allowedIds.has(c.id));
+  }, [classes, isAdmin, session]);
+
+  const maleClassCount = useMemo(
+    () => scopedClasses.filter((c) => classMatchesGenderTab(c.genderGroup, 'L')).length,
+    [scopedClasses]
+  );
+  const femaleClassCount = useMemo(
+    () => scopedClasses.filter((c) => classMatchesGenderTab(c.genderGroup, 'P')).length,
+    [scopedClasses]
+  );
+
+  useEffect(() => {
+    if (!isAdmin) {
+      if (genderTab === 'L' && maleClassCount === 0 && femaleClassCount > 0) {
+        setGenderTab('P');
+      } else if (genderTab === 'P' && femaleClassCount === 0 && maleClassCount > 0) {
+        setGenderTab('L');
+      }
+    }
+  }, [isAdmin, genderTab, maleClassCount, femaleClassCount]);
+
   const genderClasses = useMemo(
-    () => classes.filter((c) => classMatchesGenderTab(c.genderGroup, genderTab)),
-    [classes, genderTab]
+    () => scopedClasses.filter((c) => classMatchesGenderTab(c.genderGroup, genderTab)),
+    [scopedClasses, genderTab]
   );
 
   useEffect(() => {
@@ -420,10 +460,50 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
   };
 
   const handleDelete = async (st: StudentDTO) => {
+    if (!isAdmin) {
+      setQuickDeleteTargets([st]);
+      return;
+    }
     openBulkAction('delete', `Hapus Santri: ${st.fullName}`, {
       scope: 'selected',
       ids: [st.id],
     });
+  };
+
+  const openTeacherQuickDeleteSelected = () => {
+    const targets = selectAllFiltered
+      ? students
+      : students.filter((s) => selectedIds.has(s.id));
+    if (targets.length === 0) return;
+    setQuickDeleteTargets(targets);
+  };
+
+  const handleConfirmTeacherQuickDelete = async () => {
+    if (!quickDeleteTargets || quickDeleteTargets.length === 0) return;
+    setQuickDeleting(true);
+    setBanner(null);
+    try {
+      const res = await apiRequest<{ message: string; deletedCount: number }>(
+        '/students/teacher-delete',
+        {
+          method: 'POST',
+          body: { ids: quickDeleteTargets.map((s) => s.id) },
+        }
+      );
+      setQuickDeleteTargets(null);
+      clearSelection();
+      setBanner({ type: 'ok', text: res.message });
+      await loadStudents();
+      onDataMutated();
+    } catch (err) {
+      setQuickDeleteTargets(null);
+      setBanner({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Gagal menghapus data santri.',
+      });
+    } finally {
+      setQuickDeleting(false);
+    }
   };
 
   const openHistory = async (st: StudentDTO) => {
@@ -554,9 +634,13 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
       {/* Header + Actions */}
       <div className="bg-white border border-[#E2E8E5] rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-bold font-display text-[#111815]">Data Santri</h2>
+          <h2 className="text-lg font-bold font-display text-[#111815]">
+            {isAdmin ? 'Data Santri' : 'Data Santri Kelas Saya'}
+          </h2>
           <p className="text-xs text-[#55665F] mt-0.5">
-            Santri laki-laki dan perempuan dipisahkan otomatis. Mendukung impor 3 mode & pengelolaan massal aman.
+            {isAdmin
+              ? 'Santri laki-laki dan perempuan dipisahkan otomatis. Mendukung impor 3 mode & pengelolaan massal aman.'
+              : 'Tandai santri yang sudah tidak aktif lagi di kelas Anda lalu klik Hapus untuk menghapusnya langsung dari aplikasi.'}
           </p>
         </div>
 
@@ -782,14 +866,14 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
         </div>
       </div>
 
-      {/* Bulk Selection Action Bar */}
-      {isAdmin && effectiveSelectedCount > 0 && (
+      {/* Bulk Selection Action Bar (Admin: Archive & Safe Bulk Delete | Guru: Simple Mark & Delete) */}
+      {effectiveSelectedCount > 0 && (
         <div className="bg-[#0B4F35] text-white rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
           <div className="space-y-1">
             <p className="text-xs sm:text-sm font-bold">
               {selectAllFiltered
                 ? `Seluruh ${students.length} santri sesuai filter terpilih`
-                : `${effectiveSelectedCount} santri terpilih`}
+                : `${effectiveSelectedCount} santri ditandai`}
             </p>
             {!selectAllFiltered && allOnPageSelected && students.length > pageStudents.length && (
               <button
@@ -802,34 +886,47 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                openBulkAction(
-                  'archive',
-                  `Arsipkan ${effectiveSelectedCount} Santri Terpilih`,
-                  buildCurrentSelectionPayload()
-                )
-              }
-              className="h-9 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold inline-flex items-center gap-1.5"
-            >
-              <Archive className="w-3.5 h-3.5" />
-              Arsipkan Terpilih
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                openBulkAction(
-                  'delete',
-                  `Hapus ${effectiveSelectedCount} Santri Terpilih`,
-                  buildCurrentSelectionPayload()
-                )
-              }
-              className="h-9 px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Hapus Terpilih
-            </button>
+            {isAdmin ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    openBulkAction(
+                      'archive',
+                      `Arsipkan ${effectiveSelectedCount} Santri Terpilih`,
+                      buildCurrentSelectionPayload()
+                    )
+                  }
+                  className="h-9 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  Arsipkan Terpilih
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    openBulkAction(
+                      'delete',
+                      `Hapus ${effectiveSelectedCount} Santri Terpilih`,
+                      buildCurrentSelectionPayload()
+                    )
+                  }
+                  className="h-9 px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Hapus Terpilih
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={openTeacherQuickDeleteSelected}
+                className="h-9 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Hapus {effectiveSelectedCount} Santri Terpilih
+              </button>
+            )}
             <button
               type="button"
               onClick={clearSelection}
@@ -847,17 +944,15 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="bg-[#F6F8F7] border-b border-[#E2E8E5] text-xs font-semibold text-[#55665F]">
-                {isAdmin && (
-                  <th className="py-3 pl-4 pr-2 w-10">
-                    <input
-                      type="checkbox"
-                      aria-label="Pilih semua santri di halaman ini"
-                      checked={allOnPageSelected}
-                      onChange={toggleSelectPage}
-                      className="w-4 h-4 accent-[#0B4F35] cursor-pointer"
-                    />
-                  </th>
-                )}
+                <th className="py-3 pl-4 pr-2 w-10">
+                  <input
+                    type="checkbox"
+                    aria-label="Pilih semua santri di halaman ini"
+                    checked={allOnPageSelected}
+                    onChange={toggleSelectPage}
+                    className="w-4 h-4 accent-[#0B4F35] cursor-pointer"
+                  />
+                </th>
                 <th className="py-3 px-3 w-12">No</th>
                 <th className="py-3 px-4">Nama Santri</th>
                 <th className="py-3 px-4">NIS</th>
@@ -870,13 +965,13 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
             <tbody className="divide-y divide-[#EEF2F0] text-sm">
               {loading ? (
                 <tr>
-                  <td colSpan={isAdmin ? 8 : 7} className="py-10 text-center text-xs text-[#55665F]">
+                  <td colSpan={8} className="py-10 text-center text-xs text-[#55665F]">
                     Memuat data santri...
                   </td>
                 </tr>
               ) : loadError ? (
                 <tr>
-                  <td colSpan={isAdmin ? 8 : 7} className="py-10 text-center space-y-2.5">
+                  <td colSpan={8} className="py-10 text-center space-y-2.5">
                     <p className="text-sm font-bold text-red-700">Gagal memuat data santri</p>
                     <p className="text-xs text-red-600 max-w-md mx-auto">{loadError}</p>
                     <button
@@ -890,12 +985,14 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
                 </tr>
               ) : pageStudents.length === 0 ? (
                 <tr>
-                  <td colSpan={isAdmin ? 8 : 7} className="py-10 text-center space-y-2">
+                  <td colSpan={8} className="py-10 text-center space-y-2">
                     <p className="text-sm font-semibold text-[#111815]">
                       Belum ada data Santri {genderTab === 'P' ? 'Perempuan' : 'Laki-laki'} pada filter ini.
                     </p>
                     <p className="text-xs text-[#55665F]">
-                      Unduh Template Data Santri (.xlsx) lalu impor melalui tombol Impor Excel di atas.
+                      {isAdmin
+                        ? 'Unduh Template Data Santri (.xlsx) lalu impor melalui tombol Impor Excel di atas.'
+                        : 'Coba ubah tab Laki-laki/Perempuan atau filter kelas di atas.'}
                     </p>
                   </td>
                 </tr>
@@ -908,17 +1005,15 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
                       key={st.id}
                       className={`hover:bg-[#FAFCFB] ${isChecked ? 'bg-[#F3FAF6]' : ''}`}
                     >
-                      {isAdmin && (
-                        <td className="py-3 pl-4 pr-2">
-                          <input
-                            type="checkbox"
-                            aria-label={`Pilih ${st.fullName}`}
-                            checked={isChecked}
-                            onChange={() => toggleSelectRow(st.id)}
-                            className="w-4 h-4 accent-[#0B4F35] cursor-pointer"
-                          />
-                        </td>
-                      )}
+                      <td className="py-3 pl-4 pr-2">
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih ${st.fullName}`}
+                          checked={isChecked}
+                          onChange={() => toggleSelectRow(st.id)}
+                          className="w-4 h-4 accent-[#0B4F35] cursor-pointer"
+                        />
+                      </td>
                       <td className="py-3 px-3 font-mono-num text-xs text-[#55665F]">{rowNo}</td>
                       <td className="py-3 px-4">
                         <p className="font-semibold text-[#111815]">{st.fullName}</p>
@@ -974,7 +1069,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
                           >
                             <History className="w-4 h-4" />
                           </button>
-                          {isAdmin && (
+                          {isAdmin ? (
                             <>
                               <button
                                 type="button"
@@ -1001,6 +1096,16 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
                                 <Trash2 className="w-4 h-4" />
                               </button>
                             </>
+                          ) : (
+                            <button
+                              type="button"
+                              title="Hapus santri yang sudah tidak aktif dari kelas"
+                              onClick={() => handleDelete(st)}
+                              className="h-9 px-2.5 rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-100 flex items-center gap-1 text-xs font-semibold text-red-700"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Hapus
+                            </button>
                           )}
                         </div>
                       </td>
@@ -1651,6 +1756,73 @@ export const StudentsView: React.FC<StudentsViewProps> = ({ classes, isAdmin, on
                   {importing
                     ? 'Memproses Impor...'
                     : `Proses Impor (${parsedExcel?.rows.length || 0} Baris)`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Simple 1-Click Delete Modal for Teachers */}
+      {quickDeleteTargets && quickDeleteTargets.length > 0 && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8E5] rounded-2xl w-full max-w-md overflow-hidden shadow-xl">
+            <div className="px-5 py-4 border-b border-[#E2E8E5] flex items-center justify-between">
+              <div className="flex items-center gap-2 text-red-700">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <h3 className="text-base font-bold font-display">
+                  Hapus {quickDeleteTargets.length} Santri?
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={quickDeleting}
+                onClick={() => setQuickDeleteTargets(null)}
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-[#55665F] hover:bg-[#F6F8F7]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3">
+              <p className="text-xs text-[#55665F] leading-relaxed">
+                Data santri yang ditandai di bawah ini akan <strong>otomatis terhapus</strong> dari
+                daftar kelas, input nilai, ranking, dan rapor di aplikasi.
+              </p>
+              <div className="bg-[#FAFBF9] border border-[#E2E8E5] rounded-xl p-3 max-h-48 overflow-y-auto space-y-1.5">
+                {quickDeleteTargets.slice(0, 10).map((s) => (
+                  <div
+                    key={s.id}
+                    className="flex items-center justify-between gap-2 text-xs text-[#111815]"
+                  >
+                    <span className="font-semibold truncate">{s.fullName}</span>
+                    <span className="text-[11px] text-[#55665F] shrink-0">
+                      {s.currentClassName || '-'}
+                    </span>
+                  </div>
+                ))}
+                {quickDeleteTargets.length > 10 && (
+                  <p className="text-[11px] text-[#55665F] pt-1 font-medium">
+                    + {quickDeleteTargets.length - 10} santri lainnya
+                  </p>
+                )}
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={quickDeleting}
+                  onClick={() => setQuickDeleteTargets(null)}
+                  className="h-10 px-4 rounded-xl border border-[#CBD5D0] text-xs font-semibold text-[#111815] hover:bg-[#F6F8F7]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={quickDeleting}
+                  onClick={handleConfirmTeacherQuickDelete}
+                  className="h-10 px-5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-50 inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {quickDeleting ? 'Menghapus...' : 'Ya, Hapus Sekarang'}
                 </button>
               </div>
             </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { apiRequest, ApiError } from '../lib/api.ts';
 import { getGenderGroupShort } from '../shared/academic.ts';
 import type {
@@ -8,6 +8,7 @@ import type {
   SemesterDTO,
   SubjectDTO,
   TeacherDTO,
+  UserSession,
 } from '../shared/types.ts';
 import {
   ArrowDown,
@@ -30,6 +31,7 @@ interface ClassesSubjectsViewProps {
   classes: ClassDTO[];
   subjects: SubjectDTO[];
   isAdmin: boolean;
+  session?: UserSession;
   onDataMutated: () => void;
 }
 
@@ -39,6 +41,7 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
   classes,
   subjects,
   isAdmin,
+  session,
   onDataMutated,
 }) => {
   const [tab, setTab] = useState<'classes' | 'subjects' | 'years'>('classes');
@@ -89,10 +92,21 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
   };
 
   useEffect(() => {
+    if (!isAdmin) return;
     apiRequest<TeacherDTO[]>('/teachers')
       .then((rows) => setTeachers(rows.filter((t) => t.isActive)))
       .catch(() => {});
-  }, []);
+  }, [isAdmin]);
+
+  const visibleClasses = useMemo(() => {
+    if (isAdmin) return classes;
+    if (!session) return [];
+    const allowedIds = new Set<number>([
+      ...session.homeroomClassIds,
+      ...session.teacherAssignments.map((a) => a.classId),
+    ]);
+    return classes.filter((c) => allowedIds.has(c.id));
+  }, [classes, isAdmin, session]);
 
   const activeYear = academicYears.find((y) => y.isActive) || academicYears[0] || null;
   const sortedSubjects = [...subjects].sort((a, b) => a.displayOrder - b.displayOrder);
@@ -137,21 +151,24 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
     setSaving(true);
     try {
       if (editingClass) {
+        const updatePayload: Record<string, unknown> = {
+          name: classForm.name,
+          genderGroup: classForm.genderGroup,
+          pesantrenLevel: classForm.pesantrenLevel,
+          subjectIds: classForm.subjectIds,
+        };
+        if (isAdmin) {
+          updatePayload.levelOrder = Number(classForm.levelOrder);
+          updatePayload.homeroomTeacherId = classForm.homeroomTeacherId
+            ? Number(classForm.homeroomTeacherId)
+            : null;
+          updatePayload.isActive = classForm.isActive;
+        }
         await apiRequest(`/classes/${editingClass.id}`, {
           method: 'PUT',
-          body: {
-            name: classForm.name,
-            genderGroup: classForm.genderGroup,
-            pesantrenLevel: classForm.pesantrenLevel,
-            levelOrder: Number(classForm.levelOrder),
-            homeroomTeacherId: classForm.homeroomTeacherId
-              ? Number(classForm.homeroomTeacherId)
-              : null,
-            isActive: classForm.isActive,
-            subjectIds: classForm.subjectIds,
-          },
+          body: updatePayload,
         });
-        showToast('success', 'Data kelas berhasil diperbarui.');
+        showToast('success', 'Data kelas & mata pelajaran berhasil diperbarui.');
       } else {
         await apiRequest('/classes', {
           method: 'POST',
@@ -318,55 +335,59 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
       )}
 
       {/* Sub-navigation Tabs */}
-      <div className="bg-white border border-[#E2E8E5] rounded-2xl p-2 flex flex-wrap gap-1.5">
-        <button
-          type="button"
-          onClick={() => setTab('classes')}
-          className={`h-11 px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors ${
-            tab === 'classes'
-              ? 'bg-[#0B4F35] text-white'
-              : 'text-[#55665F] hover:bg-[#F6F8F7] hover:text-[#111815]'
-          }`}
-        >
-          <GraduationCap className="w-4 h-4" />
-          Daftar Kelas ({classes.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('subjects')}
-          className={`h-11 px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors ${
-            tab === 'subjects'
-              ? 'bg-[#0B4F35] text-white'
-              : 'text-[#55665F] hover:bg-[#F6F8F7] hover:text-[#111815]'
-          }`}
-        >
-          <BookOpen className="w-4 h-4" />
-          Mata Pelajaran ({subjects.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('years')}
-          className={`h-11 px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors ${
-            tab === 'years'
-              ? 'bg-[#0B4F35] text-white'
-              : 'text-[#55665F] hover:bg-[#F6F8F7] hover:text-[#111815]'
-          }`}
-        >
-          <CalendarDays className="w-4 h-4" />
-          Tahun Ajaran & Semester
-        </button>
-      </div>
+      {isAdmin && (
+        <div className="bg-white border border-[#E2E8E5] rounded-2xl p-2 flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            onClick={() => setTab('classes')}
+            className={`h-11 px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors ${
+              tab === 'classes'
+                ? 'bg-[#0B4F35] text-white'
+                : 'text-[#55665F] hover:bg-[#F6F8F7] hover:text-[#111815]'
+            }`}
+          >
+            <GraduationCap className="w-4 h-4" />
+            Daftar Kelas ({visibleClasses.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('subjects')}
+            className={`h-11 px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors ${
+              tab === 'subjects'
+                ? 'bg-[#0B4F35] text-white'
+                : 'text-[#55665F] hover:bg-[#F6F8F7] hover:text-[#111815]'
+            }`}
+          >
+            <BookOpen className="w-4 h-4" />
+            Mata Pelajaran ({subjects.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('years')}
+            className={`h-11 px-4 rounded-xl text-sm font-semibold flex items-center gap-2 transition-colors ${
+              tab === 'years'
+                ? 'bg-[#0B4F35] text-white'
+                : 'text-[#55665F] hover:bg-[#F6F8F7] hover:text-[#111815]'
+            }`}
+          >
+            <CalendarDays className="w-4 h-4" />
+            Tahun Ajaran & Semester
+          </button>
+        </div>
+      )}
 
       {/* TAB 1: CLASSES */}
-      {tab === 'classes' && (
+      {(tab === 'classes' || !isAdmin) && (
         <div className="bg-white border border-[#E2E8E5] rounded-2xl p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-base font-bold font-display text-[#111815]">
-                Manajemen Kelas & Wali Kelas
+                {isAdmin ? 'Manajemen Kelas & Wali Kelas' : 'Kelas & Mata Pelajaran Saya'}
               </h3>
               <p className="text-xs text-[#55665F] mt-0.5">
-                Atur kelas aktif, tingkat pesantren, wali kelas, dan daftar mata pelajaran tiap kelas
+                {isAdmin
+                  ? 'Atur kelas aktif, tingkat pesantren, wali kelas, dan daftar mata pelajaran tiap kelas'
+                  : 'Anda dapat langsung mengubah nama kelas, tingkat pesantren, dan daftar mata pelajaran pada kelas yang Anda ampu tanpa menunggu Admin'}
               </p>
             </div>
             {isAdmin && (
@@ -382,48 +403,52 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
           </div>
 
           {/* Gender Filter Tabs */}
-          <div className="flex flex-wrap gap-2">
-            {(
-              [
-                { id: 'all', label: `Semua Kelas (${classes.length})` },
-                {
-                  id: 'L',
-                  label: `Santri Laki-laki (${classes.filter((c) => (c.genderGroup || 'L') === 'L').length})`,
-                },
-                {
-                  id: 'P',
-                  label: `Santri Perempuan (${classes.filter((c) => c.genderGroup === 'P').length})`,
-                },
-                {
-                  id: 'LP',
-                  label: `Ikhwan & Akhwat (${classes.filter((c) => c.genderGroup === 'LP').length})`,
-                },
-              ] as const
-            ).map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setGenderFilter(f.id)}
-                className={`h-9 px-3.5 rounded-xl text-xs font-semibold border transition-colors ${
-                  genderFilter === f.id
-                    ? 'bg-[#0B4F35] text-white border-[#0B4F35]'
-                    : 'bg-white text-[#55665F] border-[#CBD5D0] hover:bg-[#F6F8F7]'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
+          {visibleClasses.length > 1 && (
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  { id: 'all', label: `Semua Kelas (${visibleClasses.length})` },
+                  {
+                    id: 'L',
+                    label: `Santri Laki-laki (${visibleClasses.filter((c) => (c.genderGroup || 'L') === 'L').length})`,
+                  },
+                  {
+                    id: 'P',
+                    label: `Santri Perempuan (${visibleClasses.filter((c) => c.genderGroup === 'P').length})`,
+                  },
+                  {
+                    id: 'LP',
+                    label: `Ikhwan & Akhwat (${visibleClasses.filter((c) => c.genderGroup === 'LP').length})`,
+                  },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setGenderFilter(f.id)}
+                  className={`h-9 px-3.5 rounded-xl text-xs font-semibold border transition-colors ${
+                    genderFilter === f.id
+                      ? 'bg-[#0B4F35] text-white border-[#0B4F35]'
+                      : 'bg-white text-[#55665F] border-[#CBD5D0] hover:bg-[#F6F8F7]'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          )}
 
-          {classes.filter((c) => genderFilter === 'all' || (c.genderGroup || 'L') === genderFilter)
-            .length === 0 ? (
+          {visibleClasses.filter(
+            (c) => genderFilter === 'all' || (c.genderGroup || 'L') === genderFilter
+          ).length === 0 ? (
             <div className="py-10 text-center text-xs text-[#55665F]">
-              Belum ada kelas pada kelompok ini. Kelas akan terbentuk otomatis saat Anda mengimpor Data
-              Santri dari Excel, atau klik Tambah Kelas.
+              {isAdmin
+                ? 'Belum ada kelas pada kelompok ini. Kelas akan terbentuk otomatis saat Anda mengimpor Data Santri dari Excel, atau klik Tambah Kelas.'
+                : 'Belum ada kelas yang ditugaskan kepada akun Anda. Hubungi Admin bila kelas Anda belum terhubung.'}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {classes
+              {visibleClasses
                 .filter((c) => genderFilter === 'all' || (c.genderGroup || 'L') === genderFilter)
                 .map((c) => (
                   <div
@@ -475,16 +500,14 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
                       </div>
                     </div>
 
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={() => openEditClass(c)}
-                        className="h-10 w-full rounded-xl border border-[#CBD5D0] bg-white text-xs font-semibold text-[#111815] hover:bg-[#F2F6F4] flex items-center justify-center gap-1.5"
-                      >
-                        <Edit2 className="w-3.5 h-3.5" />
-                        Edit Kelas & Mapel
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => openEditClass(c)}
+                      className="h-10 w-full rounded-xl border border-[#CBD5D0] bg-white text-xs font-semibold text-[#111815] hover:bg-[#F2F6F4] flex items-center justify-center gap-1.5"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                      Edit Kelas & Mapel
+                    </button>
                   </div>
                 ))}
             </div>
@@ -781,42 +804,44 @@ export const ClassesSubjectsView: React.FC<ClassesSubjectsViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#111815] mb-1">
-                    Wali Kelas
-                  </label>
-                  <select
-                    value={classForm.homeroomTeacherId}
-                    onChange={(e) =>
-                      setClassForm({ ...classForm, homeroomTeacherId: e.target.value })
-                    }
-                    className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5D0] text-sm bg-white"
-                  >
-                    <option value="">Belum ditentukan</option>
-                    {teachers.map((t) => (
-                      <option key={t.id} value={String(t.id)}>
-                        {t.fullName}
-                        {t.title ? `, ${t.title}` : ''}
-                      </option>
-                    ))}
-                  </select>
+              {isAdmin && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#111815] mb-1">
+                      Wali Kelas
+                    </label>
+                    <select
+                      value={classForm.homeroomTeacherId}
+                      onChange={(e) =>
+                        setClassForm({ ...classForm, homeroomTeacherId: e.target.value })
+                      }
+                      className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5D0] text-sm bg-white"
+                    >
+                      <option value="">Belum ditentukan</option>
+                      {teachers.map((t) => (
+                        <option key={t.id} value={String(t.id)}>
+                          {t.fullName}
+                          {t.title ? `, ${t.title}` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#111815] mb-1">
+                      Urutan Tingkat
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={classForm.levelOrder}
+                      onChange={(e) =>
+                        setClassForm({ ...classForm, levelOrder: Number(e.target.value) })
+                      }
+                      className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5D0] text-sm font-mono-num"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#111815] mb-1">
-                    Urutan Tingkat
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={classForm.levelOrder}
-                    onChange={(e) =>
-                      setClassForm({ ...classForm, levelOrder: Number(e.target.value) })
-                    }
-                    className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5D0] text-sm font-mono-num"
-                  />
-                </div>
-              </div>
+              )}
 
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
